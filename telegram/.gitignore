@@ -1,0 +1,4 @@
+# Runtime state contains chat ids; never commit it.
+subscriptions.json
+subscriptions.tmp
+__pycache__/

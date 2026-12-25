@@ -51,6 +51,16 @@ TDX 金鑰處理：使用者在頁面自填（只保存在頁面記憶體），�
 - TDX 路線資料未含班距時，候車以預設值估算並標示來源。
 - 本平台為本機服務（127.0.0.1），未含帳號與雲端同步。
 
+## Telegram Bot 範例
+
+[telegram/](telegram/) 附 Python 標準函式庫（零相依）Telegram Bot 範例：
+以指令查詢本機 API（`/routes`、`/route`、`/eta`、`/nearby`、`/plan`、
+`/directory` 等），並支援訂閱某路線在某站、預估門檻分鐘內到站時推播
+（`/subscribe`、`/subscriptions`、`/unsubscribe`）。Token 只經環境變數
+`TELEGRAM_BOT_TOKEN` 注入、不入 repo，並以 `TELEGRAM_ALLOWED_CHAT_IDS`
+chat id 白名單限制查詢與推播；附免 token 的 mock／dry-run 測試。詳見
+[telegram/README.md](telegram/README.md)。
+
 ## 開發
 
 ```bash
@@ -60,7 +70,7 @@ PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 # systemd socket activation 範例見 systemd/
 ```
 
-文件：[docs/API.md](docs/API.md)、[SKILL.md](SKILL.md)、[mcp/README.md](mcp/README.md)、[examples/](examples/)。
+文件：[docs/API.md](docs/API.md)、[SKILL.md](SKILL.md)、[mcp/README.md](mcp/README.md)、[examples/](examples/)、[telegram/README.md](telegram/README.md)。
 
 ## 涵蓋範圍表（22 縣市，2026-12-25 實測）
 
@@ -142,6 +152,18 @@ Walking at 80 m/min with a 1.2 path factor; waiting from the live arrival estima
 - When TDX route data has no headway, waiting time uses a labelled default.
 - Local service only (127.0.0.1); no accounts or cloud sync.
 
+## Telegram bot example
+
+[telegram/](telegram/) contains a Python-standard-library-only Telegram
+bot example: query the local API by command (`/routes`, `/route`, `/eta`,
+`/nearby`, `/plan`, `/directory`, ...), plus ETA subscriptions that push
+when a subscribed route is due at a subscribed stop within a threshold
+(`/subscribe`, `/subscriptions`, `/unsubscribe`). The token comes only from
+the `TELEGRAM_BOT_TOKEN` environment variable (never committed), and a
+`TELEGRAM_ALLOWED_CHAT_IDS` chat-id allowlist gates queries and pushes.
+Token-free mock/dry-run tests are included. See
+[telegram/README.md](telegram/README.md).
+
 ## Development
 
 ```bash
@@ -151,7 +173,7 @@ PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 # systemd socket activation units are in systemd/
 ```
 
-Docs: [docs/API.md](docs/API.md), [SKILL.md](SKILL.md), [mcp/README.md](mcp/README.md), [examples/](examples/).
+Docs: [docs/API.md](docs/API.md), [SKILL.md](SKILL.md), [mcp/README.md](mcp/README.md), [examples/](examples/), [telegram/README.md](telegram/README.md).
 
 ## Coverage table (22 cities/counties, verified 2026-12-25)
 

@@ -35,7 +35,7 @@ th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertic
 .err{color:var(--bad);white-space:pre-wrap;word-break:break-word}
 .ok{color:var(--ok)} .warn{color:var(--warn)}
 .badge{display:inline-block;padding:1px 7px;border-radius:10px;background:#e8eef3;font-size:12px;margin-right:4px}
-.badge.eta{background:#d5f5e3}.badge.live{background:#fdebd0}
+.badge.eta{background:#d5f5e3}.badge.live{background:#fdebd0}.badge.minibus{background:#fde8f0;color:#8e2a5b}.badge.free{background:#e8f8f0;color:#1e6b4a}
 .plan{border:1px solid var(--line);border-left:5px solid var(--accent);border-radius:8px;padding:10px;margin:8px 0}
 .plan.transfer{border-left-color:var(--accent2)}
 .plan h3{margin:0 0 6px;font-size:16px}
@@ -172,7 +172,7 @@ const I18N = {
     search:"搜尋", from:"出發地址／地標／站牌", to:"到達地址／地標／站牌", locate:"定位",
     depart:"出發時間", radius:"鄰近站牌半徑（公尺）", plan:"快速搜尋合適班次",
     planHint:"也可回 GIS 圖台點地圖，先點出發、再點到達。門牌地址常定位不到，請用地標或站牌名。",
-    stats:["路線","站位","站名","路線站序","即時車輛","到站預估列"],
+    stats:["路線","站位","站名","路線站序","即時車輛","到站預估列","線型","桃小巴路線","免費巴士路線"],
     staticTime:"靜態資料時間", realtimeTime:"即時資料時間", source:"來源",
     colRoute:"路線", colFromTo:"起訖", colOperator:"業者", colFirstLast:"首／末班（去程）", colHeadway:"班距",
     colSeq:"序", colStop:"站牌", colEta:"到站預估", mins:"分", arriving:"進站中",
@@ -186,9 +186,10 @@ const I18N = {
     clickFrom:"已設出發點", clickTo:"已設到達點", distance:"距離",
     firstLastBack:"首／末班（返程）", ticket:"票價", liveBuses:"即時車輛",
     warnBefore:"出發時間早於首班", warnAfter:"出發時間晚於末班",
-    dirNote:"22 縣市官方公車查詢目錄：免金鑰即時串接＝本平台直接載入即時資料；需 TDX 金鑰＝在本平台填金鑰查詢；官方網站查詢＝開啟縣市官方網站（僅連結，不爬未公開 API）。",
+    dirNote:"22 縣市官方公車查詢目錄：免金鑰即時串接＝本平台直接載入即時資料；免金鑰靜態串接＝路線／線型（桃園，無站序與即時）；需 TDX 金鑰＝在本平台填金鑰查詢；官方網站查詢＝開啟縣市官方網站（僅連結，不爬未公開 API）。",
     dirCounty:"縣市", dirAccess:"查詢方式", dirOfficial:"官方網站", dirNoteCol:"說明", dirLoad:"載入",
-    accessKeyless:"免金鑰即時串接", accessTdx:"需 TDX 金鑰", accessOfficial:"官方網站查詢",
+    accessKeyless:"免金鑰即時串接", accessStatic:"免金鑰靜態串接", accessTdx:"需 TDX 金鑰", accessOfficial:"官方網站查詢",
+    minibus:"桃小巴", freeBus:"免費巴士", shapes:"線型", shapeNote:"線型為上游 Geometry；無站序時不假造站牌。",
   },
   en: {
     title:"Taiwan Bus Information Platform", subtitle:"GIS stops, routes and headways - realtime bus positions - address-to-address trip planning (estimates)",
@@ -201,7 +202,7 @@ const I18N = {
     search:"Search", from:"Origin address / landmark / stop", to:"Destination address / landmark / stop", locate:"Locate",
     depart:"Departure time", radius:"Nearby-stop radius (m)", plan:"Find suitable buses",
     planHint:"You can also click the map: first click sets the origin, second sets the destination. House-number addresses often cannot be located; use a landmark or stop name.",
-    stats:["Routes","Stations","Stop names","Stop-on-route rows","Live buses","ETA rows"],
+    stats:["Routes","Stations","Stop names","Stop-on-route rows","Live buses","ETA rows","Shapes","Tao Xiao Ba routes","Free-bus routes"],
     staticTime:"Static data time", realtimeTime:"Realtime data time", source:"Source",
     colRoute:"Route", colFromTo:"From - To", colOperator:"Operator", colFirstLast:"First / last (outbound)", colHeadway:"Headway",
     colSeq:"Seq", colStop:"Stop", colEta:"Arrival estimate", mins:"min", arriving:"Arriving",
@@ -215,9 +216,10 @@ const I18N = {
     clickFrom:"Origin set", clickTo:"Destination set", distance:"distance",
     firstLastBack:"First / last (return)", ticket:"Fare", liveBuses:"Live buses",
     warnBefore:"Departure is before the first bus", warnAfter:"Departure is after the last bus",
-    dirNote:"Official bus query directory for all 22 cities/counties: keyless realtime means this platform loads live data directly; TDX key means query here with your own key; official website means open the county site (link only, no scraping of undocumented APIs).",
+    dirNote:"Official bus query directory for all 22 cities/counties: keyless realtime means this platform loads live data directly; keyless static means routes/shapes only (Taoyuan, no stop sequence or realtime); TDX key means query here with your own key; official website means open the county site (link only, no scraping of undocumented APIs).",
     dirCounty:"City / County", dirAccess:"Access", dirOfficial:"Official website", dirNoteCol:"Notes", dirLoad:"Load",
-    accessKeyless:"Keyless realtime", accessTdx:"TDX key required", accessOfficial:"Official website",
+    accessKeyless:"Keyless realtime", accessStatic:"Keyless static", accessTdx:"TDX key required", accessOfficial:"Official website",
+    minibus:"Tao Xiao Ba", freeBus:"Free bus", shapes:"Shapes", shapeNote:"Shape is upstream Geometry; no stops are fabricated when stop sequence is absent.",
   }
 };
 let lang = "zh";
@@ -311,9 +313,10 @@ async function loadCity(){
 function renderStats(){
   if(!lastSummary) return;
   const s = lastSummary, c = s.counts;
-  const vals = [c.routes, c.stations, c.stop_names, c.stop_on_route, c.realtime_buses, c.eta_rows];
+  const vals = [c.routes, c.stations, c.stop_names, c.stop_on_route, c.realtime_buses, c.eta_rows, c.shapes||0, c.taoyuan_minibus_routes||0, c.free_bus_routes||0];
   $("stats").innerHTML = vals.map((v,i)=>`<div class="stat"><b>${v.toLocaleString()}</b><span>${esc(t().stats[i])}</span></div>`).join("");
-  $("timeNote").textContent = `${t().source}: ${s.source} | ${t().staticTime}: ${s.static_time||"-"} | ${t().realtimeTime}: ${s.realtime_time||"-"}` + (s.error?` | ${s.error}`:"");
+  const lim = lang==="zh"?s.limitations_zh:s.limitations_en;
+  $("timeNote").textContent = `${t().source}: ${s.source} | ${t().staticTime}: ${s.static_time||"-"} | ${t().realtimeTime}: ${s.realtime_time||"-"}` + (lim?` | ${lim}`:"") + (s.error?` | ${s.error}`:"");
 }
 function updateExportLinks(){
   $("csvLink").href = "/api/export/routes.csv?city="+encodeURIComponent(currentCity);
@@ -338,7 +341,7 @@ function renderRoutesTable(){
     const nm = lang==="zh"?r.name_zh:r.name_en;
     const dep = lang==="zh"?r.departure_zh:r.departure_en;
     const dst = lang==="zh"?r.destination_zh:r.destination_en;
-    return `<tr><td><a href="#" data-route="${esc(r.route_id)}">${esc(nm)}</a></td><td>${esc(dep)} - ${esc(dst)}</td><td>${esc(r.operator_zh)}</td><td>${esc(r.first_bus)} / ${esc(r.last_bus)}</td><td>${esc(lang==="zh"?r.headway_text:(r.headway_avg_mins?("~"+r.headway_avg_mins+" min"):""))}</td></tr>`;
+    return `<tr><td><a href="#" data-route="${esc(r.route_id)}">${esc(nm)}</a> ${routeBadges(r)}</td><td>${esc(dep)} - ${esc(dst)}</td><td>${esc(r.operator_zh)}</td><td>${esc(r.first_bus)} / ${esc(r.last_bus)}</td><td>${esc(lang==="zh"?r.headway_text:(r.headway_avg_mins?("~"+r.headway_avg_mins+" min"):""))}</td></tr>`;
   }).join("");
   document.querySelectorAll("[data-route]").forEach(a=>a.onclick=e=>{
     e.preventDefault(); $("routeSelect").value=a.dataset.route; switchTab("map"); showRoute();
@@ -356,6 +359,13 @@ async function loadStopsInView(){
         .addTo(stopLayer);
     });
   }catch(e){ $("loadError").textContent = e.message; }
+}
+function routeBadges(r){
+  if(!r) return "";
+  let h = "";
+  if(r.is_taoyuan_minibus) h += `<span class="badge minibus">${t().minibus}</span>`;
+  if(r.is_free_bus) h += `<span class="badge free">${t().freeBus}</span>`;
+  return h;
 }
 function etaText(s){
   if(s.eta_secs!=null){
@@ -377,7 +387,8 @@ async function showRoute(){
     const dep = lang==="zh"?r.departure_zh:r.departure_en;
     const dst = lang==="zh"?r.destination_zh:r.destination_en;
     $("routeInfo").innerHTML =
-      `<b style="font-size:18px">${esc(nm)}</b> ${esc(dep)} - ${esc(dst)}<br>` +
+      `<b style="font-size:18px">${esc(nm)}</b> ${routeBadges(r)} ${esc(dep)} - ${esc(dst)}<br>` +
+      ((data.limitations_zh||data.limitations_en)?`<span class="warn">${esc(lang==="zh"?data.limitations_zh:data.limitations_en)}</span><br>`:"") +
       `${t().colOperator}: ${esc(r.operator_zh)} | ${t().colFirstLast}: ${esc(r.first_bus)} / ${esc(r.last_bus)} | ${t().firstLastBack}: ${esc(r.first_bus_back)} / ${esc(r.last_bus_back)}<br>` +
       `${t().colHeadway}: ${esc(lang==="zh"?r.headway_text:(r.headway_avg_mins?("~"+r.headway_avg_mins+" min"):"-"))} | ${t().ticket}: ${esc(lang==="zh"?r.ticket_zh:r.ticket_en)}<br>` +
       `<span class="badge live">${t().liveBuses}: ${data.realtime_buses.length}</span> ${t().realtimeTime}: ${esc(data.realtime_time||"-")}` +
@@ -387,15 +398,17 @@ async function showRoute(){
     let bounds = [];
     let rows = "";
     data.directions.forEach((d,di)=>{
-      const pts = d.stops.map(s=>[s.lat,s.lon]);
-      bounds = bounds.concat(pts);
-      L.polyline(pts,{color:colors[di%3],weight:4,opacity:.8}).addTo(routeLayer);
+      const stopPts = d.stops.map(s=>[s.lat,s.lon]);
+      const shapePts = (d.shape||[]).map(p=>[p[0],p[1]]);
+      const pts = shapePts.length>=2 ? shapePts : stopPts;
+      bounds = bounds.concat(pts.length?pts:stopPts);
+      if(pts.length>=2) L.polyline(pts,{color:colors[di%3],weight:4,opacity:.8}).addTo(routeLayer);
       d.stops.forEach(s=>{
         L.circleMarker([s.lat,s.lon],{radius:4,color:colors[di%3],fillOpacity:.9})
           .bindPopup(`<b>${esc(nameOf(s))}</b><br>${esc(t().direction[d.direction]||d.direction)} #${s.seq}`)
           .addTo(routeLayer);
       });
-      rows += `<tr><td colspan="3"><b>${esc(t().direction[d.direction]||d.direction)}</b></td></tr>`;
+      rows += `<tr><td colspan="3"><b>${esc(t().direction[d.direction]||d.direction)}</b>${(d.shape&&d.shape.length)?` <span class="badge">${t().shapes}: ${d.shape.length}</span>`:""}${d.stops.length?"":` <span class="muted">${t().shapeNote}</span>`}</td></tr>`;
       rows += d.stops.map(s=>`<tr><td>${s.seq}</td><td>${esc(nameOf(s))}</td><td>${etaText(s)}</td></tr>`).join("");
     });
     document.querySelector("#stopTable thead").innerHTML =
@@ -430,7 +443,7 @@ async function loadNearby(lat,lon){
     $("nearby").innerHTML = data.stations.map(s=>{
       const routes = s.routes.map(r=>{
         const eta = r.eta_secs!=null ? ` <span class="badge eta">${Math.max(0,Math.round(r.eta_secs/60))} ${t().mins}</span>` : "";
-        return `<span class="badge">${esc(r.route_name_zh)}</span>${eta}`;
+        const rc = routesCache.find(x=>x.route_id===r.route_id); return `<span class="badge">${esc(r.route_name_zh)}</span>${routeBadges(rc)}${eta}`;
       }).join(" ");
       return `<div style="margin:6px 0"><b>${esc(nameOf(s))}</b> <span class="muted">${s.distance_m} m</span><br>${routes}</div>`;
     }).join("");
@@ -488,7 +501,7 @@ function legHtml(leg){
   let warn = "";
   if(leg.warning && leg.warning.startsWith("before_first_bus")) warn = `<span class="warn">${t().warnBefore} ${esc(leg.warning.split(" ")[1]||"")}</span>`;
   if(leg.warning && leg.warning.startsWith("after_last_bus")) warn = `<span class="warn">${t().warnAfter} ${esc(leg.warning.split(" ")[1]||"")}</span>`;
-  return `<div><b>${esc(nm)}</b> ${t().towards} ${esc(towards)} (${esc(leg.operator_zh)})<br>
+  return `<div><b>${esc(nm)}</b> ${routeBadges(leg)} ${t().towards} ${esc(towards)} (${esc(leg.operator_zh)})<br>
     ${esc(board)} → ${esc(alight)} (${leg.stops_passed} ${t().stopsPassed})<br>
     <span class="muted">${t().wait} ${leg.wait_mins} ${t().mins} (${waitSrc}) + ${t().ride} ${leg.ride_mins} ${t().mins}</span> ${warn}</div>`;
 }
@@ -523,6 +536,8 @@ async function plan(){
     if(!opts.length) html += `<p class="warn">${t().noPlan}</p>`;
     html += opts.map(planHtml).join("");
     html += `<p class="muted">${esc(data.estimate_note)} | ${t().realtimeTime}: ${esc(data.realtime_time||"-")}</p>`;
+    const plim = lang==="zh"?data.limitations_zh:data.limitations_en;
+    if(plim) html += `<p class="warn">${esc(plim)}</p>`;
     if(data.error) html += `<p class="err">${esc(data.error)}</p>`;
     $("planResult").innerHTML = html;
     // Draw endpoints and first option stops.
@@ -546,8 +561,8 @@ async function loadDirectory(){
   }catch(e){ $("directoryNote").textContent = e.message; }
 }
 function accessBadge(a){
-  const label = a==="keyless_live"?t().accessKeyless:(a==="tdx_key"?t().accessTdx:t().accessOfficial);
-  const cls = a==="keyless_live"?"eta":(a==="tdx_key"?"live":"");
+  const label = a==="keyless_live"?t().accessKeyless:(a==="keyless_static"?t().accessStatic:(a==="tdx_key"?t().accessTdx:t().accessOfficial));
+  const cls = a==="keyless_live"?"eta":(a==="keyless_static"?"free":(a==="tdx_key"?"live":""));
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 function renderDirectory(){

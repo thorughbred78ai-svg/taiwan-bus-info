@@ -22,11 +22,23 @@
 //      （640 條路線、8,799 個站位）、GetRoute 1,122 列（640 條路線）、
 //      GetBusData 即時車輛 1,177 輛、GetEstimateTime 34,481 列，皆 HTTP 200
 //      且更新時間為當日即時。涵蓋新北市政府核准路線（含延伸臺北市路段）。
-//   2c. 桃園市資料開放平台（2026-12-25 實測，未串接）：路線資訊 XML
-//      469 條路線但無站序/座標/班距；線型與拓撲僅 2 條線型、104 條邊，
-//      非完整路網；「市區公車動態」資料集已下架（頁面 404），
-//      data.tycg.gov.tw 文件主機 DNS 無法解析。故桃園不以不完整資料假裝
-//      GIS/即時串接，改官方網站（ebus.tycg.gov.tw）導向＋TDX 金鑰查詢。
+//   2c. 桃園市資料開放平台（v1.2.0 串接，免金鑰，city=TaoyuanOpen）：
+//      「桃園市市區公車路線資料」資料集（政府資料開放授權第1版、每日更新）
+//      https://opendata.tycg.gov.tw/datalist/6d80b18f-94fd-4811-bac2-a48d72395328
+//      2026-12-25 實測實際資源端點：路線資訊 XML 469 列（457 個不重複
+//      路線 ID、T 開頭桃小巴 74 列、RouteType=免費巴士 77 列）但無站序/
+//      座標/班距/首末班；線型 XML 僅 2 條（1A 去/返程，86+122 個座標點）；
+//      拓撲僅 104 條邊（站 ID 無名稱座標）；「市區公車動態」資料集已下架
+//      （頁面 404）；data.tycg.gov.tw 文件主機 DNS 無法解析。故 TaoyuanOpen
+//      只做免金鑰路線清單/搜尋、桃小巴（T 路線）與免費巴士標示、已有線型
+//      的 GIS 繪製，如實標示無站序/無即時，不假裝完整路網。
+//   2d. 桃園完整站序/GIS/即時（city=Taoyuan，TDX 金鑰路徑，v1.2.0 強化）：
+//      StopOfRoute 站序座標、Route 路線、Shape 線型 Geometry、
+//      RouteFare 票價 IsFreeBus（免費巴士）、RealTimeByFrequency 即時位置、
+//      EstimatedTimeOfArrival 到站預估。桃小巴以路線名 T 開頭標示（官方
+//      2026-12-02 公告全市 108 條；開放路線資訊僅含 74 列 T 路線，覆蓋
+//      落差如實標示）。Shape/RouteFare 抓取失敗不阻斷站序/ETA，只標 error。
+//      2026-12-25 訪客配額已用盡，TDX 桃園探測回 429/401，筆數未於當日重驗。
 //   3. 地址定位：OpenStreetMap Nominatim（免金鑰）。實測地標/站名可定位，
 //      門牌地址常查無結果——此時請改用地標、站牌名稱或地圖點選，不假造座標。
 //
@@ -71,19 +83,47 @@ fn open_base(city: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Taoyuan open-data resource downloads (verified 2026-12-25, HTTP 200 XML).
+/// Route-info dataset d7a0513d-...; route/shape dataset 6d80b18f-... (the
+/// dataset Frank named). Resource IDs are part of the published download URL.
+const TAOYUAN_ROUTE_INFO_URL: &str = "https://opendata.tycg.gov.tw/api/dataset/d7a0513d-1a91-4ae6-a06f-fbf83190ab2a/resource/06073bd9-7ce3-4107-899a-ae63d29e0267/download";
+const TAOYUAN_SHAPE_URL: &str = "https://opendata.tycg.gov.tw/api/dataset/6d80b18f-94fd-4811-bac2-a48d72395328/resource/e19274bc-558d-4f83-8db2-56ef279eecfb/download";
+
+/// Datasets usable without a TDX key. TaoyuanOpen is keyless static only
+/// (routes + available shapes; no stop sequence, no realtime).
+fn is_keyless(city: &str) -> bool {
+    open_base(city).is_some() || city == "TaoyuanOpen"
+}
+
+/// Honest per-dataset limitation note (zh, en), empty when not applicable.
+fn dataset_limitations(city: &str) -> (&'static str, &'static str) {
+    match city {
+        "TaoyuanOpen" => (
+            "桃園開放資料免金鑰靜態串接：路線清單、桃小巴（T 路線）／免費巴士標示與上游已有線型（實測僅 1A 雙向 2 條）。上游無站序座標、班距、首末班與即時資料，故站牌查詢、附近站牌、行程規劃與 ETA 需改用 city=Taoyuan（TDX 金鑰）或桃園官方公車動態網站；開放路線資訊含 74 列 T 路線，官方公告桃小巴全市 108 條，覆蓋落差以上游為準。",
+            "Keyless Taoyuan open-data static integration: route list, Tao Xiao Ba (T-route) / free-bus badges, and upstream shapes where present (verified: only route 1A, both directions). Upstream has no stop-sequence coordinates, headways, first/last bus or realtime data, so stop search, nearby stops, trip planning and ETAs need city=Taoyuan (TDX key) or the official Taoyuan bus site. The open route list contains 74 T-route rows versus 108 Tao Xiao Ba routes announced by the city; upstream coverage prevails.",
+        ),
+        "Taoyuan" => (
+            "桃園完整站序／GIS 線型／票價 IsFreeBus／即時位置與 ETA 經 TDX（使用者金鑰；訪客配額極低）。桃小巴以 T 開頭路線名標示，免費巴士以 RouteFare IsFreeBus 標示；Shape／RouteFare 抓取失敗時只標 error，不阻斷站序與 ETA。",
+            "Full Taoyuan stop sequence, GIS shapes, RouteFare IsFreeBus, realtime positions and ETAs come via TDX (user key; tiny guest quota). Tao Xiao Ba is badged by T-prefixed route name and free buses by RouteFare IsFreeBus; Shape/RouteFare failures are flagged in error without blocking stops or ETAs.",
+        ),
+        _ => ("", ""),
+    }
+}
 const TDX_BASE: &str = "https://tdx.transportdata.tw/api/basic";
 const TDX_TOKEN_URL: &str =
     "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token";
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
-const APP_UA: &str = "taiwan-bus-info/1.1 (open source; contact via GitHub)";
+const APP_UA: &str = "taiwan-bus-info/1.2 (open source; contact via GitHub)";
 
 // (code, zh, en, center lat, center lon)
 const CITIES: &[(&str, &str, &str, f64, f64)] = &[
     ("TaipeiOpen", "臺北公車開放資料（免金鑰）", "Taipei open data (no key)", 25.033, 121.565),
     ("NewTaipeiOpen", "新北公車開放資料（免金鑰）", "New Taipei open data (no key)", 25.012, 121.465),
+    ("TaoyuanOpen", "桃園公車開放資料（免金鑰靜態：路線／桃小巴／線型）", "Taoyuan open data (keyless static: routes / Tao Xiao Ba / shapes)", 24.994, 121.301),
     ("Taipei", "臺北市（TDX）", "Taipei (TDX)", 25.033, 121.565),
     ("NewTaipei", "新北市（TDX）", "New Taipei (TDX)", 25.012, 121.465),
-    ("Taoyuan", "桃園市（TDX）", "Taoyuan (TDX)", 24.994, 121.301),
+    ("Taoyuan", "桃園市（TDX：站序／GIS／即時 ETA）", "Taoyuan (TDX: stops / GIS / realtime ETA)", 24.994, 121.301),
     ("Taichung", "臺中市（TDX）", "Taichung (TDX)", 24.138, 120.686),
     ("Tainan", "臺南市（TDX）", "Tainan (TDX)", 22.999, 120.227),
     ("Kaohsiung", "高雄市（TDX）", "Kaohsiung (TDX)", 22.627, 120.301),
@@ -114,7 +154,9 @@ fn city_meta(code: &str) -> Option<&'static (&'static str, &'static str, &'stati
 // (county code, name_zh, name_en, dataset code in this platform,
 //  access badges, official site name_zh, official URL, note_zh, note_en)
 // Access badges: "keyless_live" = keyless realtime integration in this
-// platform; "tdx_key" = in-platform via a user-supplied TDX key;
+// platform; "keyless_static" = keyless static routes/shapes only (no stop
+// sequence or realtime, Taoyuan); "tdx_key" = in-platform via a
+// user-supplied TDX key;
 // "official_site" = official county query website (link only, no scraping
 // of undocumented APIs). Official links were verified 2026-12-25 against
 // the MOTC Highway Bureau city-bus directory
@@ -130,7 +172,7 @@ type DirectoryEntry = (
 const DIRECTORY: &[DirectoryEntry] = &[
     ("Taipei", "臺北市", "Taipei City", "TaipeiOpen", &["keyless_live", "official_site"], "大臺北公車", "https://ebus.gov.taipei/", "免金鑰即時串接（臺北核准路線，含延伸新北路段）", "Keyless realtime integration (Taipei-licensed routes, incl. extensions into New Taipei)"),
     ("NewTaipei", "新北市", "New Taipei City", "NewTaipeiOpen", &["keyless_live", "official_site"], "新北市政府公車動態資訊系統", "https://e-bus.ntpc.gov.tw", "免金鑰即時串接（新北核准路線，含延伸臺北路段）", "Keyless realtime integration (New Taipei-licensed routes, incl. extensions into Taipei)"),
-    ("Taoyuan", "桃園市", "Taoyuan City", "Taoyuan", &["tdx_key", "official_site"], "桃園市公車動態資訊系統", "https://ebus.tycg.gov.tw/ebus/", "桃園開放資料實測不足以串接（路線清單無站序座標、動態資料集已下架），請用官方網站或 TDX 金鑰", "Taoyuan open data tested insufficient for integration (route list without stop coordinates; dynamic dataset removed); use the official site or a TDX key"),
+    ("Taoyuan", "桃園市", "Taoyuan City", "TaoyuanOpen", &["keyless_static", "tdx_key", "official_site"], "桃園市公車動態資訊系統", "https://ebus.tycg.gov.tw/ebus/", "免金鑰靜態串接桃園開放資料（city=TaoyuanOpen：469 列路線、桃小巴 T 路線／免費巴士標示、已有線型實測僅 1A 雙向）；站序／站牌 GIS／即時 ETA 用 city=Taoyuan（TDX 金鑰）或官方網站", "Keyless static Taoyuan open data (city=TaoyuanOpen: 469 route rows, Tao Xiao Ba T-route / free-bus badges, upstream shapes verified only for 1A both directions); stop sequence, stop GIS and realtime ETAs via city=Taoyuan (TDX key) or the official site"),
     ("Taichung", "臺中市", "Taichung City", "Taichung", &["tdx_key", "official_site"], "臺中即時公車動態資訊", "https://citybus.taichung.gov.tw/", "本平台需 TDX 金鑰；未授權不串接市府 API", "TDX key in this platform; city API not integrated without authorization"),
     ("Tainan", "臺南市", "Tainan City", "Tainan", &["tdx_key", "official_site"], "大臺南公車", "https://2384.tainan.gov.tw/NewTNBusWeb/", "本平台需 TDX 金鑰（臺南資料介接 TDX）", "TDX key in this platform (Tainan data feeds TDX)"),
     ("Kaohsiung", "高雄市", "Kaohsiung City", "Kaohsiung", &["tdx_key", "official_site"], "高雄市公車動態資訊", "https://ibusplus.tbkc.gov.tw/routeSearch", "本平台需 TDX 金鑰", "TDX key in this platform"),
@@ -186,8 +228,22 @@ struct RouteInfo {
     headway_avg_mins: Option<f64>,
     ticket_zh: String,
     ticket_en: String,
+    /// Free bus: Taoyuan open RouteType=免費巴士, or TDX RouteFare IsFreeBus.
+    is_free_bus: bool,
+    /// Tao Xiao Ba (桃小巴): Taoyuan T-prefixed route name.
+    is_taoyuan_minibus: bool,
+    route_type: String,
     #[serde(skip)]
     subroute_ids: Vec<String>,
+}
+
+/// Route shape polyline (WKT LINESTRING parsed to lat/lon points).
+#[derive(Clone, Debug, Serialize)]
+struct RouteShape {
+    route_id: String,
+    subroute_id: String,
+    direction: i64,
+    points: Vec<(f64, f64)>, // (lat, lon)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -217,11 +273,12 @@ struct Eta {
 #[derive(Clone)]
 struct Dataset {
     city: String,
-    source: String, // taipei_open | tdx | tdx_guest
+    source: String, // taipei_open | new_taipei_open | taoyuan_open | tdx | tdx_guest
     static_at: Instant,
     static_time_text: String,
     stops: Vec<StopOnRoute>,
     routes: Vec<RouteInfo>,
+    shapes: Vec<RouteShape>,
     realtime: Vec<BusPos>,
     eta: Vec<Eta>,
     realtime_at: Option<Instant>,
@@ -259,9 +316,15 @@ impl Dataset {
                 "stations": stations.len(),
                 "stop_names": names.len(),
                 "routes": self.routes.len(),
+                "shapes": self.shapes.len(),
+                "shape_points": self.shapes.iter().map(|s| s.points.len()).sum::<usize>(),
+                "free_bus_routes": self.routes.iter().filter(|r| r.is_free_bus).count(),
+                "taoyuan_minibus_routes": self.routes.iter().filter(|r| r.is_taoyuan_minibus).count(),
                 "realtime_buses": self.realtime.len(),
                 "eta_rows": self.eta.len(),
             },
+            "limitations_zh": dataset_limitations(&self.city).0,
+            "limitations_en": dataset_limitations(&self.city).1,
             "error": self.error,
         })
     }
@@ -555,6 +618,9 @@ fn parse_taipei_static(stop_json: &Value, route_json: &Value) -> (Vec<StopOnRout
                 headway_avg_mins: headway_avg,
                 ticket_zh: v_str(r, "ticketPriceDescriptionZh"),
                 ticket_en: v_str(r, "ticketPriceDescriptionEn"),
+                is_free_bus: false,
+                is_taoyuan_minibus: false,
+                route_type: String::new(),
                 subroute_ids: if sub.is_empty() { vec![] } else { vec![sub] },
             });
         }
@@ -652,6 +718,167 @@ async fn load_open_realtime(
     Ok(parse_taipei_realtime(&bus_json, &eta_json, &sub_to_route, &stop_dir))
 }
 
+// ---------- Taoyuan open data (keyless static, v1.2.0) ----------
+
+/// Tao Xiao Ba (桃小巴) routes are T-prefixed (T101, T302, T512A, ...).
+fn is_taoyuan_minibus_name(name: &str) -> bool {
+    let mut chars = name.trim().chars();
+    matches!(chars.next(), Some('T')) && matches!(chars.next(), Some(c) if c.is_ascii_digit())
+}
+
+/// Parse a WKT LINESTRING / MULTILINESTRING geometry ("lon lat,lon lat,...")
+/// into (lat, lon) points. Invalid or empty geometry yields no points.
+fn parse_linestring(geometry: &str) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    // Keep only the coordinate payload inside the outermost parentheses.
+    let inner = match (geometry.find('('), geometry.rfind(')')) {
+        (Some(a), Some(b)) if b > a => &geometry[a + 1..b],
+        _ => geometry,
+    };
+    for pair in inner.split(',') {
+        let nums: Vec<f64> = pair
+            .trim_matches(|c| c == '(' || c == ')' || c == ' ')
+            .split_whitespace()
+            .filter_map(|t| t.parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 2 {
+            let (lon, lat) = (nums[0], nums[1]);
+            if lat != 0.0 && lon != 0.0 && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                points.push((lat, lon));
+            }
+        }
+    }
+    points
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Text of the first `<tag>...</tag>` in a block (no nested same-tag support;
+/// the Taoyuan XML resources are flat records, verified 2026-12-25).
+fn xml_tag(block: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    match (block.find(&open), block.find(&close)) {
+        (Some(a), Some(b)) if b > a + open.len() => {
+            xml_unescape(block[a + open.len()..b].trim())
+        }
+        _ => String::new(),
+    }
+}
+
+/// Split flat XML records: `<Route>...</Route>` etc.
+fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(a) = rest.find(&open) {
+        let after = &rest[a + open.len()..];
+        match after.find(&close) {
+            Some(b) => {
+                out.push(&after[..b]);
+                rest = &after[b + close.len()..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Parse Taoyuan route-info XML (469 rows verified) + shape XML (2 shapes).
+/// Duplicate route IDs (same route, different ProviderId) are merged, keeping
+/// the first record. No stops: upstream has no stop-sequence coordinates.
+fn parse_taoyuan_open(route_xml: &str, shape_xml: &str) -> (Vec<RouteInfo>, Vec<RouteShape>) {
+    let mut routes: Vec<RouteInfo> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for block in xml_blocks(route_xml, "Route") {
+        let route_id = xml_tag(block, "ID");
+        let name = xml_tag(block, "nameZh");
+        if route_id.is_empty() || name.is_empty() || !seen.insert(route_id.clone()) {
+            continue;
+        }
+        let route_type = xml_tag(block, "RouteType");
+        let is_free = route_type == "免費巴士";
+        let is_minibus = is_taoyuan_minibus_name(&name);
+        let provider = xml_tag(block, "ProviderId");
+        routes.push(RouteInfo {
+            route_id,
+            name_zh: name.clone(),
+            name_en: name,
+            departure_zh: xml_tag(block, "departureZh"),
+            departure_en: String::new(),
+            destination_zh: xml_tag(block, "destinationZh"),
+            destination_en: String::new(),
+            // Upstream gives only a numeric ProviderId; do not invent a name.
+            operator_zh: if provider.is_empty() { String::new() } else { format!("業者代碼 {provider}") },
+            first_bus: String::new(),
+            last_bus: String::new(),
+            first_bus_back: String::new(),
+            last_bus_back: String::new(),
+            headway_text: String::new(),
+            headway_avg_mins: None,
+            ticket_zh: if is_free {
+                "免費巴士".to_string()
+            } else if is_minibus {
+                "桃小巴（市民卡免費優惠以官方公告為準）".to_string()
+            } else {
+                String::new()
+            },
+            ticket_en: if is_free {
+                "Free bus".to_string()
+            } else if is_minibus {
+                "Tao Xiao Ba (citizen-card free offer per official announcement)".to_string()
+            } else {
+                String::new()
+            },
+            is_free_bus: is_free,
+            is_taoyuan_minibus: is_minibus,
+            route_type,
+            subroute_ids: vec![],
+        });
+    }
+    routes.sort_by(|a, b| a.name_zh.cmp(&b.name_zh));
+    let mut shapes = Vec::new();
+    for block in xml_blocks(shape_xml, "Shape") {
+        let points = parse_linestring(&xml_tag(block, "Geometry"));
+        if points.len() < 2 {
+            continue;
+        }
+        shapes.push(RouteShape {
+            route_id: xml_tag(block, "RouteID"),
+            subroute_id: xml_tag(block, "SubRouteID"),
+            direction: xml_tag(block, "Direction").parse().unwrap_or(0),
+            points,
+        });
+    }
+    (routes, shapes)
+}
+
+async fn load_taoyuan_open() -> Result<(Vec<RouteInfo>, Vec<RouteShape>, String), String> {
+    let (status, body) = curl_fetch(TAOYUAN_ROUTE_INFO_URL, &[], None, 60).await?;
+    if status != 200 {
+        return Err(format!("Taoyuan route-info upstream HTTP {status}"));
+    }
+    let route_xml = String::from_utf8_lossy(&body).to_string();
+    // Shape failure must not block the route list; surface it as a note.
+    let (shape_xml, note) = match curl_fetch(TAOYUAN_SHAPE_URL, &[], None, 60).await {
+        Ok((200, b)) => (String::from_utf8_lossy(&b).to_string(), String::new()),
+        Ok((status, _)) => (String::new(), format!("Taoyuan shape upstream HTTP {status}")),
+        Err(e) => (String::new(), e),
+    };
+    let (routes, shapes) = parse_taoyuan_open(&route_xml, &shape_xml);
+    if routes.is_empty() {
+        return Err("Taoyuan route-info upstream returned no routes".to_string());
+    }
+    Ok((routes, shapes, note))
+}
+
 // ---------- TDX (user-supplied key, or guest with low quota) ----------
 
 fn fnv_hash(s: &str) -> u64 {
@@ -740,7 +967,7 @@ async fn tdx_get(app: &App, headers: &HeaderMap, path: &str) -> Result<Value, St
 }
 
 fn tdx_path(city: &str, kind: &str) -> String {
-    // kind: Stop | Route | StopOfRoute | RealTimeByFrequency | EstimatedTimeOfArrival | Schedule
+    // kind: Stop | Route | StopOfRoute | Shape | RouteFare | RealTimeByFrequency | EstimatedTimeOfArrival | Schedule
     if city == "InterCity" {
         format!("/v2/Bus/{kind}/InterCity?$top=100000&$format=JSON")
     } else {
@@ -748,7 +975,24 @@ fn tdx_path(city: &str, kind: &str) -> String {
     }
 }
 
-fn parse_tdx_static(stop_of_route: &Value, route_json: &Value) -> (Vec<StopOnRoute>, Vec<RouteInfo>, String) {
+fn v_bool(v: &Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(s.trim(), "true" | "True" | "1"),
+        _ => false,
+    }
+}
+
+/// TDX static: StopOfRoute + Route, plus optional Shape (Geometry) and
+/// RouteFare (IsFreeBus) for Taoyuan. `is_taoyuan` gates 桃小巴 badging.
+fn parse_tdx_static(
+    stop_of_route: &Value,
+    route_json: &Value,
+    shape_json: Option<&Value>,
+    fare_json: Option<&Value>,
+    is_taoyuan: bool,
+) -> (Vec<StopOnRoute>, Vec<RouteInfo>, Vec<RouteShape>, String) {
     let mut stops = Vec::new();
     let mut update = String::new();
     if let Some(rows) = stop_of_route.as_array() {
@@ -815,6 +1059,7 @@ fn parse_tdx_static(stop_of_route: &Value, route_json: &Value) -> (Vec<StopOnRou
                     }
                 }
             }
+            let is_minibus = is_taoyuan && is_taoyuan_minibus_name(&name_zh);
             routes.push(RouteInfo {
                 route_id: v_str(r, "RouteUID"),
                 name_zh,
@@ -832,12 +1077,49 @@ fn parse_tdx_static(stop_of_route: &Value, route_json: &Value) -> (Vec<StopOnRou
                 headway_avg_mins: None,
                 ticket_zh: v_str(r, "TicketPriceDescription"),
                 ticket_en: String::new(),
+                is_free_bus: false,
+                is_taoyuan_minibus: is_minibus,
+                route_type: String::new(),
                 subroute_ids: subs,
             });
         }
     }
+    // RouteFare IsFreeBus -> free-bus badge (any fare row for the route).
+    if let Some(rows) = fare_json.and_then(|v| v.as_array()) {
+        let free_ids: HashSet<String> = rows
+            .iter()
+            .filter(|r| v_bool(r, "IsFreeBus"))
+            .map(|r| v_str(r, "RouteUID"))
+            .filter(|id| !id.is_empty())
+            .collect();
+        for route in routes.iter_mut() {
+            if free_ids.contains(&route.route_id) {
+                route.is_free_bus = true;
+                if route.ticket_zh.is_empty() {
+                    route.ticket_zh = "免費巴士（TDX RouteFare IsFreeBus）".to_string();
+                    route.ticket_en = "Free bus (TDX RouteFare IsFreeBus)".to_string();
+                }
+            }
+        }
+    }
+    // Shape Geometry -> GIS polylines per route/direction.
+    let mut shapes = Vec::new();
+    if let Some(rows) = shape_json.and_then(|v| v.as_array()) {
+        for r in rows {
+            let points = parse_linestring(&v_str(r, "Geometry"));
+            if points.len() < 2 {
+                continue;
+            }
+            shapes.push(RouteShape {
+                route_id: v_str(r, "RouteUID"),
+                subroute_id: v_str(r, "SubRouteUID"),
+                direction: v_i64(r, "Direction"),
+                points,
+            });
+        }
+    }
     routes.sort_by(|a, b| a.name_zh.cmp(&b.name_zh));
-    (stops, routes, update)
+    (stops, routes, shapes, update)
 }
 
 fn parse_tdx_realtime(bus_json: &Value, eta_json: &Value) -> (Vec<BusPos>, Vec<Eta>, String) {
@@ -910,21 +1192,68 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
     let has_key = tdx_credentials(headers).is_some();
     let mut error = String::new();
 
-    // Static part
-    let (stops, routes, static_time, source) = if static_fresh {
+    // Static part: (stops, routes, shapes, static_time, source, static_error)
+    let (stops, routes, shapes, static_time, source, static_error) = if static_fresh {
         let d = cached.as_ref().unwrap();
-        (d.stops.clone(), d.routes.clone(), d.static_time_text.clone(), d.source.clone())
+        (
+            d.stops.clone(),
+            d.routes.clone(),
+            d.shapes.clone(),
+            d.static_time_text.clone(),
+            d.source.clone(),
+            String::new(),
+        )
     } else {
         let loaded = if let Some(base) = open {
             let source = if city == "NewTaipeiOpen" { "new_taipei_open" } else { "taipei_open" };
-            load_open_static(base).await.map(|(s, r, t)| (s, r, t, source.to_string()))
+            load_open_static(base)
+                .await
+                .map(|(s, r, t)| (s, r, Vec::new(), t, source.to_string(), String::new()))
+        } else if city == "TaoyuanOpen" {
+            // Keyless static only: routes + shapes, no stops/realtime upstream.
+            load_taoyuan_open().await.map(|(r, shapes, note)| {
+                (Vec::new(), r, shapes, String::new(), "taoyuan_open".to_string(), note)
+            })
         } else {
             let sor = tdx_get(app, headers, &tdx_path(city, "StopOfRoute")).await;
             match sor {
                 Ok(sor) => {
                     let route_json = tdx_get(app, headers, &tdx_path(city, "Route")).await?;
-                    let (s, r, t) = parse_tdx_static(&sor, &route_json);
-                    Ok((s, r, t, if has_key { "tdx".to_string() } else { "tdx_guest".to_string() }))
+                    // Taoyuan v1.2.0: Shape + RouteFare (IsFreeBus). Optional:
+                    // failure is flagged, never blocks stops/ETA, and other
+                    // cities do not spend guest quota on them.
+                    let (shape_json, fare_json, mut note) = if city == "Taoyuan" {
+                        let shape = tdx_get(app, headers, &tdx_path(city, "Shape")).await;
+                        let fare = tdx_get(app, headers, &tdx_path(city, "RouteFare")).await;
+                        let mut notes = Vec::new();
+                        let shape = match shape {
+                            Ok(v) => Some(v),
+                            Err(e) => { notes.push(format!("TDX Shape unavailable: {e}")); None }
+                        };
+                        let fare = match fare {
+                            Ok(v) => Some(v),
+                            Err(e) => { notes.push(format!("TDX RouteFare unavailable: {e}")); None }
+                        };
+                        (shape, fare, notes.join("; "))
+                    } else {
+                        (None, None, String::new())
+                    };
+                    let (s, r, shapes, t) = parse_tdx_static(
+                        &sor,
+                        &route_json,
+                        shape_json.as_ref(),
+                        fare_json.as_ref(),
+                        city == "Taoyuan",
+                    );
+                    let _ = &mut note;
+                    Ok((
+                        s,
+                        r,
+                        shapes,
+                        t,
+                        if has_key { "tdx".to_string() } else { "tdx_guest".to_string() },
+                        note,
+                    ))
                 }
                 Err(e) => Err(e),
             }
@@ -945,8 +1274,14 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
         }
     };
 
-    // Realtime part
-    let (realtime, eta, realtime_time, realtime_at) = if want_realtime && !realtime_fresh {
+    if !static_error.is_empty() {
+        error = static_error;
+    }
+    // Realtime part. TaoyuanOpen has no realtime upstream: ETA stays on the
+    // TDX key path (city=Taoyuan), so return empty without an error.
+    let (realtime, eta, realtime_time, realtime_at) = if city == "TaoyuanOpen" {
+        (vec![], vec![], String::new(), Some(Instant::now()))
+    } else if want_realtime && !realtime_fresh {
         let loaded = if let Some(base) = open {
             load_open_realtime(base, &routes, &stops).await
         } else {
@@ -964,7 +1299,7 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
         match loaded {
             Ok((b, e, t)) => (b, e, t, Some(Instant::now())),
             Err(e) => {
-                error = e;
+                error = if error.is_empty() { e } else { format!("{error}; {e}") };
                 match &cached {
                     Some(d) => (d.realtime.clone(), d.eta.clone(), d.realtime_time_text.clone(), d.realtime_at),
                     None => (vec![], vec![], String::new(), None),
@@ -984,6 +1319,7 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
         static_time_text: static_time,
         stops,
         routes,
+        shapes,
         realtime,
         eta,
         realtime_at,
@@ -1122,6 +1458,8 @@ fn leg_json(
         "route_name_zh": route.map(|r| r.name_zh.clone()).unwrap_or_default(),
         "route_name_en": route.map(|r| r.name_en.clone()).unwrap_or_default(),
         "operator_zh": route.map(|r| r.operator_zh.clone()).unwrap_or_default(),
+        "is_free_bus": route.map(|r| r.is_free_bus).unwrap_or(false),
+        "is_taoyuan_minibus": route.map(|r| r.is_taoyuan_minibus).unwrap_or(false),
         "direction": direction,
         "towards_zh": if direction == 1 { route.map(|r| r.departure_zh.clone()).unwrap_or_default() } else { route.map(|r| r.destination_zh.clone()).unwrap_or_default() },
         "towards_en": if direction == 1 { route.map(|r| r.departure_en.clone()).unwrap_or_default() } else { route.map(|r| r.destination_en.clone()).unwrap_or_default() },
@@ -1348,6 +1686,8 @@ fn plan_trips(ds: &Dataset, req: &PlanReq) -> Value {
         "direct": direct,
         "transfers": transfers,
         "estimate_note": "walk 80m/min x1.2; wait from live ETA or headway/2; ride = stop-sequence distance x1.25 at 18km/h + 0.3min/stop dwell. Estimates only, not an official timetable.",
+        "limitations_zh": dataset_limitations(&ds.city).0,
+        "limitations_en": dataset_limitations(&ds.city).1,
         "realtime_time": ds.realtime_time_text,
         "error": ds.error,
     })
@@ -1360,13 +1700,13 @@ fn err_response(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": "1.1.0", "port": 8921}))
+    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": "1.2.0", "port": 8921}))
 }
 
 async fn cities_api() -> Json<Value> {
     let cities: Vec<Value> = CITIES
         .iter()
-        .map(|c| json!({"code": c.0, "name_zh": c.1, "name_en": c.2, "lat": c.3, "lon": c.4, "needs_key": open_base(c.0).is_none()}))
+        .map(|c| json!({"code": c.0, "name_zh": c.1, "name_en": c.2, "lat": c.3, "lon": c.4, "needs_key": !is_keyless(c.0)}))
         .collect();
     Json(json!({"cities": cities}))
 }
@@ -1386,6 +1726,7 @@ async fn directory_api() -> Json<Value> {
         "count": DIRECTORY.len(),
         "access_legend": {
             "keyless_live": "keyless realtime integration in this platform",
+            "keyless_static": "keyless static routes/shapes only in this platform (no stop sequence or realtime; Taoyuan)",
             "tdx_key": "in-platform with a user-supplied TDX key (never stored)",
             "official_site": "official county query website (link only)"
         },
@@ -1418,14 +1759,14 @@ async fn sources_api() -> Json<Value> {
                 "scope_en": "New Taipei-licensed routes including extensions into Taipei; not the full Taipei city network"
             },
             {
-                "id": "taoyuan_open_test",
-                "name_zh": "桃園市資料開放平台（實測未串接）",
-                "name_en": "Taoyuan open data platform (tested, not integrated)",
-                "url": "https://opendata.tycg.gov.tw/",
-                "key": "none for the tested files",
-                "verified": "2026-12-25: route-info XML 469 routes without stop sequence/coordinates/headways; shape file only 2 shapes and topology only 104 edges (not the full network); the city-bus dynamic dataset was removed (HTTP 404); data.tycg.gov.tw API-doc host did not resolve in DNS",
-                "scope_zh": "資料不足以做 GIS/即時/行程規劃，不假裝串接；桃園請用官方公車動態網站或 TDX 金鑰",
-                "scope_en": "Insufficient for GIS/realtime/trip planning, so not integrated; use the official Taoyuan bus site or a TDX key"
+                "id": "taoyuan_open",
+                "name_zh": "桃園市資料開放平台（免金鑰靜態串接，v1.2.0）",
+                "name_en": "Taoyuan open data platform (keyless static integration, v1.2.0)",
+                "url": "https://opendata.tycg.gov.tw/datalist/6d80b18f-94fd-4811-bac2-a48d72395328",
+                "key": "none",
+                "verified": "2026-12-25: dataset page HTTP 200 (daily update, Government Open Data License v1, last updated 2026-12-25 13:17); route-info resource XML 469 rows / 457 unique route IDs / 74 T-route (Tao Xiao Ba) rows / 77 RouteType=free-bus rows, without stop sequence, coordinates, headways or first/last bus; shape resource XML only 2 shapes (route 1A both directions, 86+122 points, LINESTRING); topology only 104 edges (station IDs without names/coordinates); city-bus dynamic dataset removed (HTTP 404); data.tycg.gov.tw API-doc host did not resolve in DNS",
+                "scope_zh": "city=TaoyuanOpen：免金鑰路線清單/搜尋、桃小巴（T 路線）與免費巴士標示、已有線型 GIS。無站序/即時，站牌查詢與 ETA 用 city=Taoyuan（TDX 金鑰）或官方網站。官方公告桃小巴 108 條（2026-12-02），開放路線資訊僅 74 列 T 路線",
+                "scope_en": "city=TaoyuanOpen: keyless route list/search, Tao Xiao Ba (T-route) and free-bus badges, GIS for upstream shapes present. No stop sequence or realtime; stop search and ETAs via city=Taoyuan (TDX key) or the official site. The city announced 108 Tao Xiao Ba routes (2026-12-02); the open route list holds 74 T-route rows"
             },
             {
                 "id": "tdx",
@@ -1433,7 +1774,7 @@ async fn sources_api() -> Json<Value> {
                 "name_en": "MOTC TDX transport data service (city buses nationwide + intercity)",
                 "url": "https://tdx.transportdata.tw/",
                 "key": "user-supplied Client Id/Secret (guest mode limited to 50 requests/day/IP)",
-                "verified": "2026-12-25 guest mode: stops for Taipei/NewTaipei/Taoyuan/Taichung/Tainan/Kaohsiung/Keelung/Hsinchu/Chiayi/Yilan/Hualien/Taitung/Penghu/Kinmen/Lienchiang; Taipei routes, realtime positions, arrival estimates and headways; then HTTP 429/401 after quota",
+                "verified": "2026-12-25 guest mode: stops for Taipei/NewTaipei/Taoyuan/Taichung/Tainan/Kaohsiung/Keelung/Hsinchu/Chiayi/Yilan/Hualien/Taitung/Penghu/Kinmen/Lienchiang; Taipei routes, realtime positions, arrival estimates and headways; then HTTP 429/401 after quota. Taoyuan v1.2.0 also reads TDX Shape (Geometry) and RouteFare (IsFreeBus); on 2026-12-25 the guest quota was already exhausted (Taoyuan Shape/StopOfRoute/Route probes returned HTTP 429/401), so Taoyuan TDX counts were not re-verified that day",
                 "scope_zh": "22 縣市市區公車與公路客運；金鑰由使用者自填，只經本機換 token，不儲存不記錄",
                 "scope_en": "22 cities/counties plus intercity; key supplied by the user, exchanged locally for a token, never stored or logged"
             },
@@ -1500,11 +1841,14 @@ async fn routes_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<
                 || r.name_en.to_lowercase().contains(&query)
                 || r.departure_zh.contains(&q.q)
                 || r.destination_zh.contains(&q.q)
+                || ((q.q.contains("桃小巴") || query.contains("minibus") || query.contains("tao xiao ba"))
+                    && r.is_taoyuan_minibus)
+                || ((q.q.contains("免費") || query == "free") && r.is_free_bus)
         })
         .take(limit)
         .map(|r| serde_json::to_value(r).unwrap_or(json!({})))
         .collect();
-    Json(json!({"city": ds.city, "source": ds.source, "total": ds.routes.len(), "routes": routes, "error": ds.error})).into_response()
+    Json(json!({"city": ds.city, "source": ds.source, "total": ds.routes.len(), "routes": routes, "limitations_zh": dataset_limitations(&ds.city).0, "limitations_en": dataset_limitations(&ds.city).1, "error": ds.error})).into_response()
 }
 
 async fn stops_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
@@ -1547,7 +1891,7 @@ async fn stops_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<C
             break;
         }
     }
-    Json(json!({"city": ds.city, "source": ds.source, "stops": out, "truncated": out.len() >= limit, "error": ds.error})).into_response()
+    Json(json!({"city": ds.city, "source": ds.source, "stops": out, "truncated": out.len() >= limit, "limitations_zh": dataset_limitations(&ds.city).0, "limitations_en": dataset_limitations(&ds.city).1, "error": ds.error})).into_response()
 }
 
 async fn route_detail_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
@@ -1561,8 +1905,15 @@ async fn route_detail_api(State(app): State<App>, headers: HeaderMap, Query(q): 
     };
     let mut directions: Vec<Value> = Vec::new();
     for dir in [0i64, 1, 2] {
-        if let Some(idx) = ds.index.get(&(q.route_id.clone(), dir)) {
-            if idx.is_empty() {
+        let shape_points: Vec<Value> = ds
+            .shapes
+            .iter()
+            .filter(|sh| sh.route_id == q.route_id && sh.direction == dir)
+            .flat_map(|sh| sh.points.iter().map(|(lat, lon)| json!([lat, lon])).collect::<Vec<_>>())
+            .collect();
+        let empty_idx: Vec<usize> = Vec::new();
+        if let Some(idx) = ds.index.get(&(q.route_id.clone(), dir)).or(if shape_points.is_empty() { None } else { Some(&empty_idx) }) {
+            if idx.is_empty() && shape_points.is_empty() {
                 continue;
             }
             let stops: Vec<Value> = idx
@@ -1589,7 +1940,7 @@ async fn route_detail_api(State(app): State<App>, headers: HeaderMap, Query(q): 
                     })
                 })
                 .collect();
-            directions.push(json!({"direction": dir, "stops": stops}));
+            directions.push(json!({"direction": dir, "stops": stops, "shape": shape_points}));
         }
     }
     let buses: Vec<Value> = ds
@@ -1604,6 +1955,8 @@ async fn route_detail_api(State(app): State<App>, headers: HeaderMap, Query(q): 
         "directions": directions,
         "realtime_buses": buses,
         "realtime_time": ds.realtime_time_text,
+        "limitations_zh": dataset_limitations(&ds.city).0,
+        "limitations_en": dataset_limitations(&ds.city).1,
         "error": ds.error,
     }))
     .into_response()
@@ -1669,8 +2022,11 @@ async fn nearby_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<
         });
         let route_name = ds.route(&s.route_id).map(|r| r.name_zh.clone()).unwrap_or_default();
         let eta = ds.eta.iter().find(|e| e.route_id == s.route_id && e.stop_id == s.stop_id && e.direction == s.direction);
+        let route_flags = ds.route(&s.route_id);
         let entry = json!({
             "route_id": s.route_id, "route_name_zh": route_name, "direction": s.direction,
+            "is_free_bus": route_flags.map(|r| r.is_free_bus).unwrap_or(false),
+            "is_taoyuan_minibus": route_flags.map(|r| r.is_taoyuan_minibus).unwrap_or(false),
             "stop_id": s.stop_id,
             "eta_secs": eta.and_then(|e| e.estimate_secs),
             "eta_status": eta.map(|e| e.status_code).unwrap_or(0),
@@ -1684,7 +2040,7 @@ async fn nearby_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<
             break;
         }
     }
-    Json(json!({"city": ds.city, "source": ds.source, "radius_m": radius, "stations": groups, "realtime_time": ds.realtime_time_text, "error": ds.error})).into_response()
+    Json(json!({"city": ds.city, "source": ds.source, "radius_m": radius, "stations": groups, "realtime_time": ds.realtime_time_text, "limitations_zh": dataset_limitations(&ds.city).0, "limitations_en": dataset_limitations(&ds.city).1, "error": ds.error})).into_response()
 }
 
 async fn geocode_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
@@ -1812,14 +2168,16 @@ async fn routes_csv(State(app): State<App>, headers: HeaderMap, Query(q): Query<
         Ok(d) => d,
         Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
     };
-    let mut out = String::from("route_id,name_zh,name_en,departure_zh,destination_zh,operator_zh,first_bus,last_bus,first_bus_back,last_bus_back,headway_text,city,source\n");
+    let mut out = String::from("route_id,name_zh,name_en,departure_zh,destination_zh,operator_zh,first_bus,last_bus,first_bus_back,last_bus_back,headway_text,is_free_bus,is_taoyuan_minibus,route_type,city,source\n");
     for r in &ds.routes {
         out.push_str(&[
             csv_escape(&r.route_id), csv_escape(&r.name_zh), csv_escape(&r.name_en),
             csv_escape(&r.departure_zh), csv_escape(&r.destination_zh), csv_escape(&r.operator_zh),
             csv_escape(&r.first_bus), csv_escape(&r.last_bus),
             csv_escape(&r.first_bus_back), csv_escape(&r.last_bus_back),
-            csv_escape(&r.headway_text), csv_escape(&ds.city), csv_escape(&ds.source),
+            csv_escape(&r.headway_text),
+            r.is_free_bus.to_string(), r.is_taoyuan_minibus.to_string(),
+            csv_escape(&r.route_type), csv_escape(&ds.city), csv_escape(&ds.source),
         ].join(","));
         out.push('\n');
     }
@@ -1938,12 +2296,15 @@ mod tests {
 
     #[test]
     fn cities_cover_taiwan() {
-        // TaipeiOpen + NewTaipeiOpen + 22 TDX cities/counties + InterCity
-        assert_eq!(CITIES.len(), 25);
+        // TaipeiOpen + NewTaipeiOpen + TaoyuanOpen + 22 TDX cities/counties + InterCity
+        assert_eq!(CITIES.len(), 26);
         assert!(open_base("TaipeiOpen").is_some());
         assert!(open_base("NewTaipeiOpen").is_some());
         assert!(open_base("Taoyuan").is_none());
+        assert!(is_keyless("TaoyuanOpen"));
+        assert!(!is_keyless("Taoyuan"));
         assert!(city_meta("Taoyuan").is_some());
+        assert!(city_meta("TaoyuanOpen").is_some());
         assert!(city_meta("InterCity").is_some());
         assert!(city_meta("Nowhere").is_none());
     }
@@ -1999,10 +2360,21 @@ mod tests {
             "Operators": [{"OperatorName": {"Zh_tw": "桃園客運", "En": "Taoyuan Bus"}}],
             "SubRoutes": [{"SubRouteUID": "TAO1010", "Direction": 0, "FirstBusTime": "0600", "LastBusTime": "2200"}]
         }]);
-        let (stops, routes, _) = parse_tdx_static(&sor, &routes);
+        let shape = json!([{
+            "RouteUID": "TAO101", "SubRouteUID": "TAO1010", "Direction": 0,
+            "Geometry": "LINESTRING(121.305556 25.026746,121.300000 25.020000)"
+        }]);
+        let fare = json!([{"RouteUID": "TAO101", "IsFreeBus": true, "FarePricingType": 0}]);
+        let (stops, routes, shapes, _) =
+            parse_tdx_static(&sor, &routes, Some(&shape), Some(&fare), true);
         assert_eq!(stops.len(), 2);
         assert_eq!(routes[0].name_zh, "101");
         assert_eq!(routes[0].first_bus, "06:00");
+        assert!(routes[0].is_free_bus);
+        assert!(!routes[0].is_taoyuan_minibus);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].points.len(), 2);
+        assert!((shapes[0].points[0].0 - 25.026746).abs() < 1e-9);
         let bus = json!([{"PlateNumb": "ABC-123", "RouteUID": "TAO101", "SubRouteUID": "TAO1010", "RouteName": {"Zh_tw": "101", "En": "101"}, "Direction": 0, "BusPosition": {"PositionLat": 25.02, "PositionLon": 121.30}, "Speed": 30, "Azimuth": 90, "GPSTime": "2026-12-25T18:00:00+08:00", "DutyStatus": 1}]);
         let eta = json!([{"RouteUID": "TAO101", "StopUID": "TAO1", "Direction": 0, "StopStatus": 0, "EstimateTime": 300}]);
         let (buses, eta, _) = parse_tdx_realtime(&bus, &eta);
@@ -2051,8 +2423,12 @@ mod tests {
                 headway_avg_mins: Some(10.0),
                 ticket_zh: String::new(),
                 ticket_en: String::new(),
+                is_free_bus: false,
+                is_taoyuan_minibus: false,
+                route_type: String::new(),
                 subroute_ids: vec![],
             }],
+            shapes: vec![],
             realtime: vec![],
             eta: vec![],
             realtime_at: None,
@@ -2115,8 +2491,10 @@ mod tests {
             .collect();
         assert_eq!(keyless, vec!["Taipei", "NewTaipei"]);
         let taoyuan = DIRECTORY.iter().find(|d| d.0 == "Taoyuan").unwrap();
+        assert!(taoyuan.4.contains(&"keyless_static"));
         assert!(taoyuan.4.contains(&"tdx_key"));
         assert!(!taoyuan.4.contains(&"keyless_live"));
+        assert_eq!(taoyuan.3, "TaoyuanOpen");
     }
 
     #[test]
@@ -2136,6 +2514,42 @@ mod tests {
         assert_eq!(eta[0].status_code, -1);
         assert_eq!(eta[1].direction, 1);
         assert_eq!(eta[1].estimate_secs, Some(300));
+    }
+
+    #[test]
+    fn parse_taoyuan_open_sample() {
+        // Shapes/names mirror the verified 2026-12-25 upstream XML records.
+        let route_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<BusInfo>
+<Route><ID>3020</ID><ProviderId>1</ProviderId><nameZh>1A</nameZh><ddesc>中壢分局 - 桃園巨蛋</ddesc><departureZh>中壢分局</departureZh><destinationZh>桃園巨蛋</destinationZh><gxcode>3020</gxcode><RouteType>RTY</RouteType></Route>
+<Route><ID>7302</ID><ProviderId>29</ProviderId><nameZh>T302</nameZh><ddesc>捷運山鼻站 - 大古山遊客中心</ddesc><departureZh>捷運山鼻站</departureZh><destinationZh>大古山遊客中心</destinationZh><gxcode>7302</gxcode><RouteType>RTY</RouteType></Route>
+<Route><ID>608</ID><ProviderId>19</ProviderId><nameZh>L608</nameZh><departureZh>甲</departureZh><destinationZh>乙</destinationZh><RouteType>免費巴士</RouteType></Route>
+<Route><ID>3020</ID><ProviderId>2</ProviderId><nameZh>1A</nameZh><departureZh>中壢分局</departureZh><destinationZh>桃園巨蛋</destinationZh><RouteType>RTY</RouteType></Route>
+</BusInfo>"#;
+        let shape_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<BusShapeList><Shape><RouteID>3020</RouteID><Zh_tw>1A</Zh_tw><En>1A</En><SubRouteID>3020</SubRouteID><Direction>0</Direction><Geometry>LINESTRING(121.22202 24.95368,121.32502 24.99349)</Geometry></Shape></BusShapeList>"#;
+        let (routes, shapes) = parse_taoyuan_open(route_xml, shape_xml);
+        assert_eq!(routes.len(), 3, "duplicate route ID merged");
+        let t302 = routes.iter().find(|r| r.name_zh == "T302").unwrap();
+        assert!(t302.is_taoyuan_minibus);
+        assert!(!t302.is_free_bus);
+        let l608 = routes.iter().find(|r| r.name_zh == "L608").unwrap();
+        assert!(l608.is_free_bus);
+        assert!(!l608.is_taoyuan_minibus);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].route_id, "3020");
+        assert_eq!(shapes[0].points.len(), 2);
+        assert!(is_taoyuan_minibus_name("T512A"));
+        assert!(!is_taoyuan_minibus_name("T"));
+        assert!(!is_taoyuan_minibus_name("307"));
+    }
+
+    #[test]
+    fn linestring_parsing() {
+        assert_eq!(parse_linestring("LINESTRING(121.0 25.0,121.1 25.1)").len(), 2);
+        assert_eq!(parse_linestring("MULTILINESTRING((121.0 25.0,121.1 25.1))").len(), 2);
+        assert!(parse_linestring("").is_empty());
+        assert!(parse_linestring("LINESTRING(0 0)").is_empty());
     }
 
     #[test]

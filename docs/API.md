@@ -6,13 +6,13 @@ TDX 金鑰（選填）：在 TDX 縣市查詢時，於請求標頭帶 `X-TDX-Cli
 `X-TDX-Client-Secret`，或設定環境變數 `TDX_CLIENT_ID` / `TDX_CLIENT_SECRET`。
 金鑰只用於向 TDX 換 token（記憶體快取），不儲存、不記錄。未帶金鑰時用 TDX
 訪客模式（每 IP 每日 50 次，超限回 502 並附上游 429/401 訊息）。
-`city=TaipeiOpen` 為臺北開放資料、`city=NewTaipeiOpen` 為新北開放資料，皆免金鑰（同型態 .gz，GIS/路線/即時/ETA/規劃共用）。
+`city=TaipeiOpen` 為臺北開放資料、`city=NewTaipeiOpen` 為新北開放資料，皆免金鑰（同型態 .gz，GIS/路線/即時/ETA/規劃共用）。`city=TaoyuanOpen` 為桃園開放資料免金鑰靜態串接（v1.2.0：路線清單、桃小巴 T 路線／免費巴士標示、已有線型；無站序/即時，回應含 `limitations_zh/en`）；桃園站序／站牌 GIS／即時 ETA 用 `city=Taoyuan`（TDX 金鑰，含 Shape 線型與 RouteFare `IsFreeBus`）。
 
 Optional TDX key: send `X-TDX-Client-Id` and `X-TDX-Client-Secret` headers, or
 set `TDX_CLIENT_ID` / `TDX_CLIENT_SECRET`. The key is only exchanged for a TDX
 token (memory cache); never stored or logged. Without a key, TDX guest mode
 applies (50 requests/day/IP; HTTP 502 with the upstream 429/401 message).
-`city=TaipeiOpen` (Taipei) and `city=NewTaipeiOpen` (New Taipei) are keyless open data with the same .gz schema, sharing GIS/routes/realtime/ETA/planning.
+`city=TaipeiOpen` (Taipei) and `city=NewTaipeiOpen` (New Taipei) are keyless open data with the same .gz schema, sharing GIS/routes/realtime/ETA/planning. `city=TaoyuanOpen` is keyless static Taoyuan open data (v1.2.0: route list, Tao Xiao Ba T-route / free-bus badges, shapes present; no stop sequence or realtime, responses carry `limitations_zh/en`); Taoyuan stops, stop GIS and realtime ETAs use `city=Taoyuan` (TDX key, including Shape geometry and RouteFare `IsFreeBus`).
 
 ## Endpoints
 
@@ -20,13 +20,13 @@ applies (50 requests/day/IP; HTTP 502 with the upstream 429/401 message).
 |---|---|---|
 | GET | `/` | 雙語 GIS 前端 / Bilingual GIS frontend |
 | GET | `/api/health` | 健康檢查 / Health check |
-| GET | `/api/cities` | 資料範圍清單（TaipeiOpen＋NewTaipeiOpen＋22 縣市＋InterCity）/ Dataset list |
-| GET | `/api/directory` | 22 縣市官方公車查詢目錄（免金鑰即時／需 TDX 金鑰／官方網站）/ 22-county official directory |
+| GET | `/api/cities` | 資料範圍清單（TaipeiOpen＋NewTaipeiOpen＋TaoyuanOpen＋22 縣市＋InterCity）/ Dataset list |
+| GET | `/api/directory` | 22 縣市官方公車查詢目錄（免金鑰即時／免金鑰靜態／需 TDX 金鑰／官方網站）/ 22-county official directory |
 | GET | `/api/sources` | 資料來源與實測紀錄 / Sources and verification notes |
-| GET | `/api/summary?city=` | 筆數彙總（路線／站位／站名／站序／即時車輛／ETA）/ Counts |
-| GET | `/api/routes?city=&q=&limit=` | 路線清單與搜尋（含首末班、班距、票價）/ Routes |
+| GET | `/api/summary?city=` | 筆數彙總（路線／站位／站名／站序／線型／桃小巴／免費巴士／即時車輛／ETA）/ Counts |
+| GET | `/api/routes?city=&q=&limit=` | 路線清單與搜尋（含首末班、班距、票價、`is_free_bus`、`is_taoyuan_minibus`；`q=桃小巴`／`q=免費` 篩選）/ Routes |
 | GET | `/api/stops?city=&q=&bbox=minLon,minLat,maxLon,maxLat&limit=` | 站牌（站位去重）/ Stops, deduplicated by station |
-| GET | `/api/route?city=&route_id=` | 路線詳情：雙向站序、逐站 ETA、即時車輛 / Route detail |
+| GET | `/api/route?city=&route_id=` | 路線詳情：雙向站序、線型 `shape`（[lat,lon] 點列）、逐站 ETA、即時車輛 / Route detail |
 | GET | `/api/realtime?city=&route_id=&limit=` | 即時公車位置 / Realtime bus positions |
 | GET | `/api/nearby?city=&lat=&lon=&radius=` | 附近站牌＋各路線 ETA / Nearby stops with ETAs |
 | GET | `/api/geocode?city=&q=` | 地址／地標定位（站牌名比對＋Nominatim）/ Geocoding |

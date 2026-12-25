@@ -18,9 +18,11 @@ tools directly.
 | `bus_plan` | `POST /api/plan` | 地址到地址行程規劃（估算） |
 
 TDX 金鑰若需使用，由 MCP client 以 `X-TDX-Client-Id` /
-`X-TDX-Client-Secret` 標頭傳入；本服務不儲存金鑰。預設 `city=TaipeiOpen`，`city=NewTaipeiOpen` 亦免金鑰。行程時間為估算，引用時須標示非官方時刻表。
+`X-TDX-Client-Secret` 標頭傳入；本服務不儲存金鑰。預設 `city=TaipeiOpen`，`city=NewTaipeiOpen` 亦免金鑰即時，`city=TaoyuanOpen` 免金鑰靜態（桃園路線／桃小巴／線型，無站序與即時）；桃園站序／ETA 用 `city=Taoyuan` TDX 金鑰。行程時間為估算，引用時須標示非官方時刻表。
 
 If a TDX key is used, the MCP client passes it via the `X-TDX-Client-Id` /
 `X-TDX-Client-Secret` headers; this service never stores it. The default `city=TaipeiOpen` and
-`city=NewTaipeiOpen` need no key. Trip times are estimates and must be labelled
-as unofficial when quoted.
+`city=NewTaipeiOpen` need no key (realtime); `city=TaoyuanOpen` is keyless
+static (Taoyuan routes / Tao Xiao Ba / shapes, no stops or realtime), while
+Taoyuan stops/ETAs use `city=Taoyuan` with a TDX key. Trip times are
+estimates and must be labelled as unofficial when quoted.

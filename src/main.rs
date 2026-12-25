@@ -16,6 +16,17 @@
 //      至 TDX 以外任何地方；亦可用環境變數 TDX_CLIENT_ID/TDX_CLIENT_SECRET。
 //      實測訪客模式取得：臺北/新北/桃園/臺中/臺南/高雄/基隆/新竹/嘉義/
 //      宜蘭/花蓮/臺東/澎湖/金門/連江站牌、臺北路線/即時位置/到站預估/班距。
+//   2b. 新北市公車動態資訊開放資料（data.ntpc.gov.tw，免金鑰，v1.1.0 新增）
+//      https://tcgbusfs.blob.core.windows.net/ntpcbus/GetStop.gz 等，
+//      與臺北同型態 .gz。2026-12-25 18:41 實測：GetStop 33,435 列
+//      （640 條路線、8,799 個站位）、GetRoute 1,122 列（640 條路線）、
+//      GetBusData 即時車輛 1,177 輛、GetEstimateTime 34,481 列，皆 HTTP 200
+//      且更新時間為當日即時。涵蓋新北市政府核准路線（含延伸臺北市路段）。
+//   2c. 桃園市資料開放平台（2026-12-25 實測，未串接）：路線資訊 XML
+//      469 條路線但無站序/座標/班距；線型與拓撲僅 2 條線型、104 條邊，
+//      非完整路網；「市區公車動態」資料集已下架（頁面 404），
+//      data.tycg.gov.tw 文件主機 DNS 無法解析。故桃園不以不完整資料假裝
+//      GIS/即時串接，改官方網站（ebus.tycg.gov.tw）導向＋TDX 金鑰查詢。
 //   3. 地址定位：OpenStreetMap Nominatim（免金鑰）。實測地標/站名可定位，
 //      門牌地址常查無結果——此時請改用地標、站牌名稱或地圖點選，不假造座標。
 //
@@ -49,15 +60,27 @@ const INDEX: &str = include_str!("index.html");
 const STATIC_TTL_SECS: u64 = 6 * 3600;
 const REALTIME_TTL_SECS: u64 = 30;
 const TAIPEI_BASE: &str = "https://tcgbusfs.blob.core.windows.net/blobbus";
+const NEW_TAIPEI_BASE: &str = "https://tcgbusfs.blob.core.windows.net/ntpcbus";
+
+/// Keyless open-data datasets sharing the Taipei/New Taipei .gz schema.
+/// Returns the upstream base URL for a dataset code, if it is keyless.
+fn open_base(city: &str) -> Option<&'static str> {
+    match city {
+        "TaipeiOpen" => Some(TAIPEI_BASE),
+        "NewTaipeiOpen" => Some(NEW_TAIPEI_BASE),
+        _ => None,
+    }
+}
 const TDX_BASE: &str = "https://tdx.transportdata.tw/api/basic";
 const TDX_TOKEN_URL: &str =
     "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token";
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
-const APP_UA: &str = "taiwan-bus-info/1.0 (open source; contact via GitHub)";
+const APP_UA: &str = "taiwan-bus-info/1.1 (open source; contact via GitHub)";
 
 // (code, zh, en, center lat, center lon)
 const CITIES: &[(&str, &str, &str, f64, f64)] = &[
     ("TaipeiOpen", "臺北公車開放資料（免金鑰）", "Taipei open data (no key)", 25.033, 121.565),
+    ("NewTaipeiOpen", "新北公車開放資料（免金鑰）", "New Taipei open data (no key)", 25.012, 121.465),
     ("Taipei", "臺北市（TDX）", "Taipei (TDX)", 25.033, 121.565),
     ("NewTaipei", "新北市（TDX）", "New Taipei (TDX)", 25.012, 121.465),
     ("Taoyuan", "桃園市（TDX）", "Taoyuan (TDX)", 24.994, 121.301),
@@ -86,6 +109,48 @@ const CITIES: &[(&str, &str, &str, f64, f64)] = &[
 fn city_meta(code: &str) -> Option<&'static (&'static str, &'static str, &'static str, f64, f64)> {
     CITIES.iter().find(|c| c.0 == code)
 }
+
+// ---------- 22-county official directory ----------
+// (county code, name_zh, name_en, dataset code in this platform,
+//  access badges, official site name_zh, official URL, note_zh, note_en)
+// Access badges: "keyless_live" = keyless realtime integration in this
+// platform; "tdx_key" = in-platform via a user-supplied TDX key;
+// "official_site" = official county query website (link only, no scraping
+// of undocumented APIs). Official links were verified 2026-12-25 against
+// the MOTC Highway Bureau city-bus directory
+// (https://www.taiwanbus.tw/eBUSPage/link3.aspx) and fetched individually;
+// the Tainan site (2384.tainan.gov.tw) reset direct fetches from the test
+// host but is the URL published by both that directory and the Tainan
+// Public Transportation Office.
+type DirectoryEntry = (
+    &'static str, &'static str, &'static str, &'static str,
+    &'static [&'static str], &'static str, &'static str,
+    &'static str, &'static str,
+);
+const DIRECTORY: &[DirectoryEntry] = &[
+    ("Taipei", "臺北市", "Taipei City", "TaipeiOpen", &["keyless_live", "official_site"], "大臺北公車", "https://ebus.gov.taipei/", "免金鑰即時串接（臺北核准路線，含延伸新北路段）", "Keyless realtime integration (Taipei-licensed routes, incl. extensions into New Taipei)"),
+    ("NewTaipei", "新北市", "New Taipei City", "NewTaipeiOpen", &["keyless_live", "official_site"], "新北市政府公車動態資訊系統", "https://e-bus.ntpc.gov.tw", "免金鑰即時串接（新北核准路線，含延伸臺北路段）", "Keyless realtime integration (New Taipei-licensed routes, incl. extensions into Taipei)"),
+    ("Taoyuan", "桃園市", "Taoyuan City", "Taoyuan", &["tdx_key", "official_site"], "桃園市公車動態資訊系統", "https://ebus.tycg.gov.tw/ebus/", "桃園開放資料實測不足以串接（路線清單無站序座標、動態資料集已下架），請用官方網站或 TDX 金鑰", "Taoyuan open data tested insufficient for integration (route list without stop coordinates; dynamic dataset removed); use the official site or a TDX key"),
+    ("Taichung", "臺中市", "Taichung City", "Taichung", &["tdx_key", "official_site"], "臺中即時公車動態資訊", "https://citybus.taichung.gov.tw/", "本平台需 TDX 金鑰；未授權不串接市府 API", "TDX key in this platform; city API not integrated without authorization"),
+    ("Tainan", "臺南市", "Tainan City", "Tainan", &["tdx_key", "official_site"], "大臺南公車", "https://2384.tainan.gov.tw/NewTNBusWeb/", "本平台需 TDX 金鑰（臺南資料介接 TDX）", "TDX key in this platform (Tainan data feeds TDX)"),
+    ("Kaohsiung", "高雄市", "Kaohsiung City", "Kaohsiung", &["tdx_key", "official_site"], "高雄市公車動態資訊", "https://ibusplus.tbkc.gov.tw/routeSearch", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("Keelung", "基隆市", "Keelung City", "Keelung", &["tdx_key", "official_site"], "基隆市公共汽車管理處", "https://www.klcba.gov.tw/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("Hsinchu", "新竹市", "Hsinchu City", "Hsinchu", &["tdx_key", "official_site"], "竹塹交通資訊網", "https://hisatisfy.hccg.gov.tw/ibusWeb/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("HsinchuCounty", "新竹縣", "Hsinchu County", "HsinchuCounty", &["tdx_key", "official_site"], "新竹縣智慧公車便民查詢網", "https://ibus.hsinchu.gov.tw/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("MiaoliCounty", "苗栗縣", "Miaoli County", "MiaoliCounty", &["tdx_key", "official_site"], "苗栗縣政府交通工務處", "https://www.miaoli.gov.tw/public_works/", "本平台需 TDX 金鑰；官方連結為主管機關頁", "TDX key in this platform; official link is the authority page"),
+    ("ChanghuaCounty", "彰化縣", "Changhua County", "ChanghuaCounty", &["tdx_key", "official_site"], "彰化公車-eBus動態資訊系統", "https://chbus.chcg.gov.tw/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("NantouCounty", "南投縣", "Nantou County", "NantouCounty", &["tdx_key", "official_site"], "南投縣政府交通指南", "https://www.nantou.gov.tw/big5/introduction-transportation_guide.php", "本平台需 TDX 金鑰；官方連結為縣府交通指南", "TDX key in this platform; official link is the county transport guide"),
+    ("YunlinCounty", "雲林縣", "Yunlin County", "YunlinCounty", &["tdx_key", "official_site"], "雲林縣公車動態系統", "https://ebus.yunlin.gov.tw/ibusWeb/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("ChiayiCounty", "嘉義縣", "Chiayi County", "ChiayiCounty", &["tdx_key", "official_site"], "嘉義縣公共汽車管理處", "https://bus.cyhg.gov.tw/Default.aspx", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("Chiayi", "嘉義市", "Chiayi City", "Chiayi", &["tdx_key", "official_site"], "嘉義市政府交通處", "https://traffic.chiayi.gov.tw/cp.aspx?n=4138#bus-timely", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("PingtungCounty", "屏東縣", "Pingtung County", "PingtungCounty", &["tdx_key", "official_site"], "屏東縣政府即時交通資訊網", "https://ebus.pthg.gov.tw/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("YilanCounty", "宜蘭縣", "Yilan County", "YilanCounty", &["tdx_key", "official_site"], "宜蘭縣政府交通處", "https://trp.e-land.gov.tw/", "本平台需 TDX 金鑰；官方連結為主管機關頁", "TDX key in this platform; official link is the authority page"),
+    ("HualienCounty", "花蓮縣", "Hualien County", "HualienCounty", &["tdx_key", "official_site"], "花蓮交通E點通", "https://traffic.hl.gov.tw/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("TaitungCounty", "臺東縣", "Taitung County", "TaitungCounty", &["tdx_key", "official_site"], "臺東縣觀光資訊網（交通）", "https://tour.taitung.gov.tw/zh-tw/traffic/taitung", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("PenghuCounty", "澎湖縣", "Penghu County", "PenghuCounty", &["tdx_key", "official_site"], "澎湖縣政府公共車船管理處", "https://www.penghu.gov.tw/phpto/index.jsp", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("KinmenCounty", "金門縣", "Kinmen County", "KinmenCounty", &["tdx_key", "official_site"], "金門縣政府公共車船管理處", "https://bus.kinmen.gov.tw/", "本平台需 TDX 金鑰", "TDX key in this platform"),
+    ("LienchiangCounty", "連江縣", "Lienchiang County", "LienchiangCounty", &["tdx_key", "official_site"], "縣營馬祖日報社網站（時刻表）", "https://www.matsu-news.gov.tw", "本平台需 TDX 金鑰；官方時刻表見馬祖日報社網站", "TDX key in this platform; official timetable via the Matsu Daily News site"),
+];
 
 // ---------- model ----------
 
@@ -498,7 +563,12 @@ fn parse_taipei_static(stop_json: &Value, route_json: &Value) -> (Vec<StopOnRout
     (stops, routes, update)
 }
 
-fn parse_taipei_realtime(bus_json: &Value, eta_json: &Value, sub_to_route: &HashMap<String, String>) -> (Vec<BusPos>, Vec<Eta>, String) {
+fn parse_taipei_realtime(
+    bus_json: &Value,
+    eta_json: &Value,
+    sub_to_route: &HashMap<String, String>,
+    stop_dir: &HashMap<(String, String), i64>,
+) -> (Vec<BusPos>, Vec<Eta>, String) {
     let update = bus_json
         .get("EssentialInfo")
         .map(|e| v_str(e, "UpdateTime"))
@@ -532,10 +602,22 @@ fn parse_taipei_realtime(bus_json: &Value, eta_json: &Value, sub_to_route: &Hash
     if let Some(rows) = eta_json.get("BusInfo").and_then(|v| v.as_array()) {
         for r in rows {
             let est = v_i64(r, "EstimateTime");
+            // EstimateTime GoBack is not a pure direction: 0 outbound,
+            // 1 return, 2 not departed yet, 3 last bus departed (official
+            // API doc), and live rows also carry 2 with a positive estimate
+            // and 0 on return stops. The stop-on-route record has exactly
+            // one direction, so derive direction from it when known.
+            let route_id = v_str(r, "RouteID");
+            let stop_id = v_str(r, "StopID");
+            let go_back = v_i64(r, "GoBack");
+            let direction = stop_dir
+                .get(&(route_id.clone(), stop_id.clone()))
+                .copied()
+                .unwrap_or(if go_back == 0 || go_back == 1 { go_back } else { 2 });
             eta.push(Eta {
-                route_id: v_str(r, "RouteID"),
-                stop_id: v_str(r, "StopID"),
-                direction: v_i64(r, "GoBack"),
+                route_id,
+                stop_id,
+                direction,
                 estimate_secs: if est >= 0 { Some(est) } else { None },
                 status_code: if est >= 0 { 0 } else { est },
             });
@@ -544,22 +626,30 @@ fn parse_taipei_realtime(bus_json: &Value, eta_json: &Value, sub_to_route: &Hash
     (buses, eta, update)
 }
 
-async fn load_taipei_static() -> Result<(Vec<StopOnRoute>, Vec<RouteInfo>, String), String> {
-    let stop_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetStop.gz")).await?;
-    let route_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetRoute.gz")).await?;
+async fn load_open_static(base: &str) -> Result<(Vec<StopOnRoute>, Vec<RouteInfo>, String), String> {
+    let stop_json = curl_gzip_json(&format!("{base}/GetStop.gz")).await?;
+    let route_json = curl_gzip_json(&format!("{base}/GetRoute.gz")).await?;
     Ok(parse_taipei_static(&stop_json, &route_json))
 }
 
-async fn load_taipei_realtime(routes: &[RouteInfo]) -> Result<(Vec<BusPos>, Vec<Eta>, String), String> {
+async fn load_open_realtime(
+    base: &str,
+    routes: &[RouteInfo],
+    stops: &[StopOnRoute],
+) -> Result<(Vec<BusPos>, Vec<Eta>, String), String> {
     let mut sub_to_route: HashMap<String, String> = HashMap::new();
     for r in routes {
         for s in &r.subroute_ids {
             sub_to_route.insert(s.clone(), r.route_id.clone());
         }
     }
-    let bus_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetBusData.gz")).await?;
-    let eta_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetEstimateTime.gz")).await?;
-    Ok(parse_taipei_realtime(&bus_json, &eta_json, &sub_to_route))
+    let stop_dir: HashMap<(String, String), i64> = stops
+        .iter()
+        .map(|s| ((s.route_id.clone(), s.stop_id.clone()), s.direction))
+        .collect();
+    let bus_json = curl_gzip_json(&format!("{base}/GetBusData.gz")).await?;
+    let eta_json = curl_gzip_json(&format!("{base}/GetEstimateTime.gz")).await?;
+    Ok(parse_taipei_realtime(&bus_json, &eta_json, &sub_to_route, &stop_dir))
 }
 
 // ---------- TDX (user-supplied key, or guest with low quota) ----------
@@ -816,7 +906,7 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
         return Ok(cached.unwrap());
     }
 
-    let is_taipei_open = city == "TaipeiOpen";
+    let open = open_base(city);
     let has_key = tdx_credentials(headers).is_some();
     let mut error = String::new();
 
@@ -825,8 +915,9 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
         let d = cached.as_ref().unwrap();
         (d.stops.clone(), d.routes.clone(), d.static_time_text.clone(), d.source.clone())
     } else {
-        let loaded = if is_taipei_open {
-            load_taipei_static().await.map(|(s, r, t)| (s, r, t, "taipei_open".to_string()))
+        let loaded = if let Some(base) = open {
+            let source = if city == "NewTaipeiOpen" { "new_taipei_open" } else { "taipei_open" };
+            load_open_static(base).await.map(|(s, r, t)| (s, r, t, source.to_string()))
         } else {
             let sor = tdx_get(app, headers, &tdx_path(city, "StopOfRoute")).await;
             match sor {
@@ -856,8 +947,8 @@ async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime:
 
     // Realtime part
     let (realtime, eta, realtime_time, realtime_at) = if want_realtime && !realtime_fresh {
-        let loaded = if is_taipei_open {
-            load_taipei_realtime(&routes).await
+        let loaded = if let Some(base) = open {
+            load_open_realtime(base, &routes, &stops).await
         } else {
             let bus = tdx_get(app, headers, &tdx_path(city, "RealTimeByFrequency")).await;
             match bus {
@@ -1269,15 +1360,38 @@ fn err_response(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": "1.0.0", "port": 8921}))
+    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": "1.1.0", "port": 8921}))
 }
 
 async fn cities_api() -> Json<Value> {
     let cities: Vec<Value> = CITIES
         .iter()
-        .map(|c| json!({"code": c.0, "name_zh": c.1, "name_en": c.2, "lat": c.3, "lon": c.4, "needs_key": c.0 != "TaipeiOpen"}))
+        .map(|c| json!({"code": c.0, "name_zh": c.1, "name_en": c.2, "lat": c.3, "lon": c.4, "needs_key": open_base(c.0).is_none()}))
         .collect();
     Json(json!({"cities": cities}))
+}
+
+async fn directory_api() -> Json<Value> {
+    let counties: Vec<Value> = DIRECTORY
+        .iter()
+        .map(|d| json!({
+            "code": d.0, "name_zh": d.1, "name_en": d.2,
+            "dataset": d.3, "access": d.4,
+            "official_name_zh": d.5, "official_url": d.6,
+            "note_zh": d.7, "note_en": d.8,
+        }))
+        .collect();
+    Json(json!({
+        "counties": counties,
+        "count": DIRECTORY.len(),
+        "access_legend": {
+            "keyless_live": "keyless realtime integration in this platform",
+            "tdx_key": "in-platform with a user-supplied TDX key (never stored)",
+            "official_site": "official county query website (link only)"
+        },
+        "verified": "2026-12-25: official links cross-checked against the MOTC Highway Bureau city-bus directory (taiwanbus.tw/eBUSPage/link3.aspx) and fetched individually (HTTP 200 except Tainan 2384.tainan.gov.tw, which reset direct fetches; that URL is published by the directory and the Tainan Public Transportation Office). Nantou and Miaoli/Yilan links are the county authority pages listed there / by the county government.",
+        "directory_source": "https://www.taiwanbus.tw/eBUSPage/link3.aspx"
+    }))
 }
 
 async fn sources_api() -> Json<Value> {
@@ -1292,6 +1406,26 @@ async fn sources_api() -> Json<Value> {
                 "verified": "2026-12-25: GetStop 28798 rows / 416 routes / 5377 stations, GetRoute 791 rows, GetBusData 1449 realtime buses, GetEstimateTime 29415 rows",
                 "scope_zh": "臺北市政府核准路線（含延伸新北市路段），非新北市自有市區公車全集",
                 "scope_en": "Taipei-licensed routes including extensions into New Taipei; not the full New Taipei city network"
+            },
+            {
+                "id": "new_taipei_open",
+                "name_zh": "新北市公車動態資訊開放資料（data.ntpc.gov.tw）",
+                "name_en": "New Taipei City bus open data (data.ntpc.gov.tw)",
+                "url": "https://tcgbusfs.blob.core.windows.net/ntpcbus/",
+                "key": "none",
+                "verified": "2026-12-25 18:41: GetStop 33435 rows / 640 routes / 8799 stations, GetRoute 1122 rows, GetBusData 1177 realtime buses, GetEstimateTime 34481 rows; same .gz schema as Taipei",
+                "scope_zh": "新北市政府核准路線（含延伸臺北市路段），非臺北市自有市區公車全集",
+                "scope_en": "New Taipei-licensed routes including extensions into Taipei; not the full Taipei city network"
+            },
+            {
+                "id": "taoyuan_open_test",
+                "name_zh": "桃園市資料開放平台（實測未串接）",
+                "name_en": "Taoyuan open data platform (tested, not integrated)",
+                "url": "https://opendata.tycg.gov.tw/",
+                "key": "none for the tested files",
+                "verified": "2026-12-25: route-info XML 469 routes without stop sequence/coordinates/headways; shape file only 2 shapes and topology only 104 edges (not the full network); the city-bus dynamic dataset was removed (HTTP 404); data.tycg.gov.tw API-doc host did not resolve in DNS",
+                "scope_zh": "資料不足以做 GIS/即時/行程規劃，不假裝串接；桃園請用官方公車動態網站或 TDX 金鑰",
+                "scope_en": "Insufficient for GIS/realtime/trip planning, so not integrated; use the official Taoyuan bus site or a TDX key"
             },
             {
                 "id": "tdx",
@@ -1773,6 +1907,7 @@ async fn main() {
         .route("/api/health", get(health))
         .route("/api/cities", get(cities_api))
         .route("/api/sources", get(sources_api))
+        .route("/api/directory", get(directory_api))
         .route("/api/summary", get(summary_api))
         .route("/api/routes", get(routes_api))
         .route("/api/stops", get(stops_api))
@@ -1803,8 +1938,11 @@ mod tests {
 
     #[test]
     fn cities_cover_taiwan() {
-        // TaipeiOpen + 22 TDX cities/counties + InterCity
-        assert_eq!(CITIES.len(), 24);
+        // TaipeiOpen + NewTaipeiOpen + 22 TDX cities/counties + InterCity
+        assert_eq!(CITIES.len(), 25);
+        assert!(open_base("TaipeiOpen").is_some());
+        assert!(open_base("NewTaipeiOpen").is_some());
+        assert!(open_base("Taoyuan").is_none());
         assert!(city_meta("Taoyuan").is_some());
         assert!(city_meta("InterCity").is_some());
         assert!(city_meta("Nowhere").is_none());
@@ -1958,6 +2096,46 @@ mod tests {
         };
         let out = plan_trips(&ds, &req);
         assert!(out["direct"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn directory_covers_22_counties() {
+        assert_eq!(DIRECTORY.len(), 22);
+        let codes: HashSet<&str> = DIRECTORY.iter().map(|d| d.0).collect();
+        assert_eq!(codes.len(), 22);
+        for d in DIRECTORY {
+            assert!(d.6.starts_with("https://"), "{} official url", d.0);
+            assert!(city_meta(d.3).is_some(), "{} dataset", d.0);
+            assert!(d.4.contains(&"official_site"), "{} official badge", d.0);
+        }
+        let keyless: Vec<&str> = DIRECTORY
+            .iter()
+            .filter(|d| d.4.contains(&"keyless_live"))
+            .map(|d| d.0)
+            .collect();
+        assert_eq!(keyless, vec!["Taipei", "NewTaipei"]);
+        let taoyuan = DIRECTORY.iter().find(|d| d.0 == "Taoyuan").unwrap();
+        assert!(taoyuan.4.contains(&"tdx_key"));
+        assert!(!taoyuan.4.contains(&"keyless_live"));
+    }
+
+    #[test]
+    fn eta_direction_from_stop_record() {
+        // GoBack 2 (not departed) and GoBack 0 on a return stop must both
+        // resolve to the stop-on-route direction.
+        let bus = json!({"EssentialInfo": {"UpdateTime": "2026/12/25 18:41:10"}, "BusInfo": []});
+        let eta = json!({"BusInfo": [
+            {"RouteID": 16591, "StopID": 216344, "EstimateTime": "-1", "GoBack": "2"},
+            {"RouteID": 16591, "StopID": 999, "EstimateTime": "300", "GoBack": "0"}
+        ]});
+        let mut stop_dir = HashMap::new();
+        stop_dir.insert(("16591".to_string(), "216344".to_string()), 0i64);
+        stop_dir.insert(("16591".to_string(), "999".to_string()), 1i64);
+        let (_, eta, _) = parse_taipei_realtime(&bus, &eta, &HashMap::new(), &stop_dir);
+        assert_eq!(eta[0].direction, 0);
+        assert_eq!(eta[0].status_code, -1);
+        assert_eq!(eta[1].direction, 1);
+        assert_eq!(eta[1].estimate_secs, Some(300));
     }
 
     #[test]

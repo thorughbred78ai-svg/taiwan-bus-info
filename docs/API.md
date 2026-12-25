@@ -6,13 +6,13 @@ TDX 金鑰（選填）：在 TDX 縣市查詢時，於請求標頭帶 `X-TDX-Cli
 `X-TDX-Client-Secret`，或設定環境變數 `TDX_CLIENT_ID` / `TDX_CLIENT_SECRET`。
 金鑰只用於向 TDX 換 token（記憶體快取），不儲存、不記錄。未帶金鑰時用 TDX
 訪客模式（每 IP 每日 50 次，超限回 502 並附上游 429/401 訊息）。
-`city=TaipeiOpen` 為臺北開放資料，免金鑰。
+`city=TaipeiOpen` 為臺北開放資料、`city=NewTaipeiOpen` 為新北開放資料，皆免金鑰（同型態 .gz，GIS/路線/即時/ETA/規劃共用）。
 
 Optional TDX key: send `X-TDX-Client-Id` and `X-TDX-Client-Secret` headers, or
 set `TDX_CLIENT_ID` / `TDX_CLIENT_SECRET`. The key is only exchanged for a TDX
 token (memory cache); never stored or logged. Without a key, TDX guest mode
 applies (50 requests/day/IP; HTTP 502 with the upstream 429/401 message).
-`city=TaipeiOpen` is Taipei open data and needs no key.
+`city=TaipeiOpen` (Taipei) and `city=NewTaipeiOpen` (New Taipei) are keyless open data with the same .gz schema, sharing GIS/routes/realtime/ETA/planning.
 
 ## Endpoints
 
@@ -20,7 +20,8 @@ applies (50 requests/day/IP; HTTP 502 with the upstream 429/401 message).
 |---|---|---|
 | GET | `/` | 雙語 GIS 前端 / Bilingual GIS frontend |
 | GET | `/api/health` | 健康檢查 / Health check |
-| GET | `/api/cities` | 資料範圍清單（TaipeiOpen＋22 縣市＋InterCity）/ Dataset list |
+| GET | `/api/cities` | 資料範圍清單（TaipeiOpen＋NewTaipeiOpen＋22 縣市＋InterCity）/ Dataset list |
+| GET | `/api/directory` | 22 縣市官方公車查詢目錄（免金鑰即時／需 TDX 金鑰／官方網站）/ 22-county official directory |
 | GET | `/api/sources` | 資料來源與實測紀錄 / Sources and verification notes |
 | GET | `/api/summary?city=` | 筆數彙總（路線／站位／站名／站序／即時車輛／ETA）/ Counts |
 | GET | `/api/routes?city=&q=&limit=` | 路線清單與搜尋（含首末班、班距、票價）/ Routes |

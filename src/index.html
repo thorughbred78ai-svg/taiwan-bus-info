@@ -82,6 +82,7 @@ footer{font-size:12px;color:var(--muted);padding:0 18px 24px;max-width:1280px;ma
     <button data-tab="map" class="active" id="tabMap">GIS 圖台</button>
     <button data-tab="routes" id="tabRoutes">路線／班次</button>
     <button data-tab="plan" id="tabPlan">行程規劃</button>
+    <button data-tab="directory" id="tabDirectory">縣市目錄</button>
     <button data-tab="sources" id="tabSources">資料來源</button>
   </div>
 
@@ -145,6 +146,12 @@ footer{font-size:12px;color:var(--muted);padding:0 18px 24px;max-width:1280px;ma
     <div id="planResult"></div>
   </section>
 
+  <section id="pane-directory" class="card" style="display:none">
+    <p class="muted" id="directoryNote"></p>
+    <div class="scroll"><table id="directoryTable"><thead></thead><tbody></tbody></table></div>
+    <p class="muted" id="directoryVerified"></p>
+  </section>
+
   <section id="pane-sources" class="card" style="display:none">
     <div id="sourcesBox" class="muted">—</div>
   </section>
@@ -158,7 +165,7 @@ const I18N = {
     title:"台灣公車資訊平台", subtitle:"GIS 站牌／路線／班次・即時公車位置・地址到地址行程規劃（估算）",
     cityLabel:"資料範圍", load:"載入", loading:"載入中…", tdxCheck:"驗證金鑰",
     tdxNote:"金鑰只保存在本頁記憶體，經本機服務換 token，不儲存、不記錄。未填則用訪客模式（每 IP 每日 50 次）。",
-    tabMap:"GIS 圖台", tabRoutes:"路線／班次", tabPlan:"行程規劃", tabSources:"資料來源",
+    tabMap:"GIS 圖台", tabRoutes:"路線／班次", tabPlan:"行程規劃", tabDirectory:"縣市目錄", tabSources:"資料來源",
     routePick:"路線", showRoute:"顯示路線與即時車輛", auto:"每 30 秒更新即時位置", stopsInView:"載入目前視野站牌",
     mapLegend:"橘點＝即時公車；藍點＝站牌。點地圖可設定行程起訖點（並查附近站牌）。",
     routeInfo:"路線資訊", nearby:"附近站牌（點地圖查詢）",
@@ -179,12 +186,15 @@ const I18N = {
     clickFrom:"已設出發點", clickTo:"已設到達點", distance:"距離",
     firstLastBack:"首／末班（返程）", ticket:"票價", liveBuses:"即時車輛",
     warnBefore:"出發時間早於首班", warnAfter:"出發時間晚於末班",
+    dirNote:"22 縣市官方公車查詢目錄：免金鑰即時串接＝本平台直接載入即時資料；需 TDX 金鑰＝在本平台填金鑰查詢；官方網站查詢＝開啟縣市官方網站（僅連結，不爬未公開 API）。",
+    dirCounty:"縣市", dirAccess:"查詢方式", dirOfficial:"官方網站", dirNoteCol:"說明", dirLoad:"載入",
+    accessKeyless:"免金鑰即時串接", accessTdx:"需 TDX 金鑰", accessOfficial:"官方網站查詢",
   },
   en: {
     title:"Taiwan Bus Information Platform", subtitle:"GIS stops, routes and headways - realtime bus positions - address-to-address trip planning (estimates)",
     cityLabel:"Dataset", load:"Load", loading:"Loading...", tdxCheck:"Check key",
     tdxNote:"The key stays in this page's memory and is exchanged for a token by the local service only; never stored or logged. Leave blank for guest mode (50 requests/day/IP).",
-    tabMap:"GIS Map", tabRoutes:"Routes / Headways", tabPlan:"Trip Planner", tabSources:"Data Sources",
+    tabMap:"GIS Map", tabRoutes:"Routes / Headways", tabPlan:"Trip Planner", tabDirectory:"County Directory", tabSources:"Data Sources",
     routePick:"Route", showRoute:"Show route and live buses", auto:"Refresh live positions every 30s", stopsInView:"Load stops in view",
     mapLegend:"Orange dots are live buses; blue dots are stops. Click the map to set trip endpoints (and query nearby stops).",
     routeInfo:"Route information", nearby:"Nearby stops (click the map)",
@@ -205,12 +215,15 @@ const I18N = {
     clickFrom:"Origin set", clickTo:"Destination set", distance:"distance",
     firstLastBack:"First / last (return)", ticket:"Fare", liveBuses:"Live buses",
     warnBefore:"Departure is before the first bus", warnAfter:"Departure is after the last bus",
+    dirNote:"Official bus query directory for all 22 cities/counties: keyless realtime means this platform loads live data directly; TDX key means query here with your own key; official website means open the county site (link only, no scraping of undocumented APIs).",
+    dirCounty:"City / County", dirAccess:"Access", dirOfficial:"Official website", dirNoteCol:"Notes", dirLoad:"Load",
+    accessKeyless:"Keyless realtime", accessTdx:"TDX key required", accessOfficial:"Official website",
   }
 };
 let lang = "zh";
 const t = () => I18N[lang];
 const $ = id => document.getElementById(id);
-let cities = [], currentCity = "TaipeiOpen", routesCache = [], currentRouteId = "";
+let cities = [], currentCity = "TaipeiOpen", routesCache = [], currentRouteId = "", directoryCache = null;
 let fromPoint = null, toPoint = null, clickStage = 0, refreshTimer = null, lastSummary = null;
 
 const map = L.map("map").setView([25.033, 121.565], 12);
@@ -246,7 +259,7 @@ function applyLang(){
   $("cityLabel").textContent=x.cityLabel; $("loadBtn").textContent=x.load;
   $("tdxCheckBtn").textContent=x.tdxCheck; $("tdxNote").textContent=x.tdxNote;
   $("tabMap").textContent=x.tabMap; $("tabRoutes").textContent=x.tabRoutes;
-  $("tabPlan").textContent=x.tabPlan; $("tabSources").textContent=x.tabSources;
+  $("tabPlan").textContent=x.tabPlan; $("tabDirectory").textContent=x.tabDirectory; $("tabSources").textContent=x.tabSources;
   $("routePickLabel").textContent=x.routePick; $("showRouteBtn").textContent=x.showRoute;
   $("autoLabel").textContent=x.auto; $("stopsInViewBtn").textContent=x.stopsInView;
   $("mapLegend").textContent=x.mapLegend; $("routeInfoTitle").textContent=x.routeInfo;
@@ -262,7 +275,7 @@ function fillCityOptions(){
   const sel = $("city"); const cur = sel.value || currentCity;
   sel.innerHTML = cities.map(c=>`<option value="${esc(c.code)}">${esc(lang==="zh"?c.name_zh:c.name_en)}</option>`).join("");
   sel.value = cur;
-  $("tdxRow").style.display = sel.value==="TaipeiOpen" ? "none" : "flex";
+  const meta0 = cities.find(c=>c.code===sel.value); $("tdxRow").style.display = meta0 && !meta0.needs_key ? "none" : "flex";
 }
 async function init(){
   const data = await api("/api/cities");
@@ -272,10 +285,11 @@ async function init(){
   $("departTime").value = String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0");
   await loadCity();
   loadSources();
+  loadDirectory();
 }
 async function loadCity(){
   currentCity = $("city").value;
-  $("tdxRow").style.display = currentCity==="TaipeiOpen" ? "none" : "flex";
+  const metaC = cities.find(c=>c.code===currentCity); $("tdxRow").style.display = metaC && !metaC.needs_key ? "none" : "flex";
   $("loadError").textContent = "";
   $("loadBtn").disabled = true; $("loadBtn").textContent = t().loading;
   try{
@@ -525,6 +539,35 @@ async function plan(){
   }catch(e){ $("planError").textContent = e.message; }
   finally{ $("planBtn").disabled = false; }
 }
+async function loadDirectory(){
+  try{
+    if(!directoryCache) directoryCache = await api("/api/directory");
+    renderDirectory();
+  }catch(e){ $("directoryNote").textContent = e.message; }
+}
+function accessBadge(a){
+  const label = a==="keyless_live"?t().accessKeyless:(a==="tdx_key"?t().accessTdx:t().accessOfficial);
+  const cls = a==="keyless_live"?"eta":(a==="tdx_key"?"live":"");
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+function renderDirectory(){
+  if(!directoryCache) return;
+  $("directoryNote").textContent = t().dirNote;
+  document.querySelector("#directoryTable thead").innerHTML =
+    `<tr><th>${t().dirCounty}</th><th>${t().dirAccess}</th><th>${t().dirOfficial}</th><th>${t().dirNoteCol}</th><th></th></tr>`;
+  document.querySelector("#directoryTable tbody").innerHTML = directoryCache.counties.map(c=>`
+    <tr>
+      <td><b>${esc(lang==="zh"?c.name_zh:c.name_en)}</b></td>
+      <td>${c.access.map(accessBadge).join(" ")}</td>
+      <td><a href="${esc(c.official_url)}" target="_blank" rel="noopener">${esc(lang==="zh"?c.official_name_zh:(c.name_en+" official site"))}</a></td>
+      <td>${esc(lang==="zh"?c.note_zh:c.note_en)}</td>
+      <td><button class="ghost" data-dataset="${esc(c.dataset)}">${t().dirLoad}</button></td>
+    </tr>`).join("");
+  document.querySelectorAll("[data-dataset]").forEach(b=>b.onclick=()=>{
+    $("city").value = b.dataset.dataset; switchTab("map"); loadCity();
+  });
+  $("directoryVerified").textContent = directoryCache.verified + " " + directoryCache.directory_source;
+}
 async function loadSources(){
   try{
     const data = await api("/api/sources");
@@ -541,12 +584,13 @@ async function loadSources(){
 }
 function switchTab(name){
   document.querySelectorAll(".tabs button").forEach(b=>b.classList.toggle("active", b.dataset.tab===name));
-  ["map","routes","plan","sources"].forEach(n=>$("pane-"+n).style.display = n===name?"block":"none");
+  ["map","routes","plan","directory","sources"].forEach(n=>$("pane-"+n).style.display = n===name?"block":"none");
+  if(name==="directory") loadDirectory();
   if(name==="map") setTimeout(()=>map.invalidateSize(),50);
 }
 document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
-$("langBtn").onclick=()=>{ lang = lang==="zh"?"en":"zh"; applyLang(); renderStats(); renderRoutesTable(); loadSources(); };
-$("city").onchange=()=>{ $("tdxRow").style.display = $("city").value==="TaipeiOpen"?"none":"flex"; };
+$("langBtn").onclick=()=>{ lang = lang==="zh"?"en":"zh"; applyLang(); renderStats(); renderRoutesTable(); loadSources(); renderDirectory(); };
+$("city").onchange=()=>{ const m=cities.find(c=>c.code===$("city").value); $("tdxRow").style.display = m && !m.needs_key ? "none" : "flex"; };
 $("loadBtn").onclick=loadCity;
 $("showRouteBtn").onclick=showRoute;
 $("stopsInViewBtn").onclick=loadStopsInView;

@@ -14,13 +14,15 @@
 
 > **非官方發布。** 行程時間為估算，非官方時刻表；即時位置與到站預估以 TDX／業者資料為準，查無即時資料時不假造。程式／AI 輸出須經專業判斷，不得作為行政處分之唯一依據。
 
-Rust axum 單一服務（綁 `127.0.0.1:8921`、前端內嵌、mimalloc、systemd socket activation＋600 秒閒置退出），提供全台公車 GIS 圖台（站牌／路線／班次）、即時公車位置、到站預估、附近站牌，以及「出發地址＋時間 → 到達地址」快速搜尋合適班次、鄰近站牌與預估搭乘到達時間（直達＋一次轉乘）。
+Rust axum 單一服務（綁 `127.0.0.1:8921`、前端內嵌、mimalloc、systemd socket activation＋600 秒閒置退出），提供全台公車 GIS 圖台（站牌／路線／班次）、即時公車位置、到站預估、附近站牌，以及「出發地址＋時間 → 到達地址」快速搜尋合適班次、鄰近站牌與預估搭乘到達時間（直達＋一次轉乘）。免金鑰即時串接臺北與新北（v1.1.0 新增新北）；22 縣市另有官方公車查詢連結目錄（平台「縣市目錄」分頁／`GET /api/directory`），其餘縣市在本平台需使用者自填 TDX 金鑰，或改用官方網站查詢。
 
 ## 資料來源（2026-12-25 實測）
 
 | 來源 | 上游 | 金鑰／登入 | 實測結果 | 本服務 API |
 |---|---|---|---|---|
 | 臺北市公車動態資訊開放資料（data.taipei） | `tcgbusfs.blob.core.windows.net/blobbus/GetStop.gz` 等五檔 | 免 | 200：站序 28,798 列／416 條路線／5,377 個站位；路線 791 列；即時車輛 1,449 輛（18:22）；到站預估 29,415 列。涵蓋臺北市核准路線（含延伸新北市路段），非新北市自有市區公車全集 | `city=TaipeiOpen`（預設） |
+| 新北市公車動態資訊開放資料（data.ntpc.gov.tw） | `tcgbusfs.blob.core.windows.net/ntpcbus/GetStop.gz` 等同型態五檔 | 免 | 2026-12-25 18:41 實測 200：站序 33,435 列／640 條路線／8,799 個站位；路線 1,122 列；即時車輛 1,177 輛；到站預估 34,481 列。涵蓋新北市核准路線（含延伸臺北市路段），非臺北市自有市區公車全集。ETA 方向以站序紀錄為準（上游 GoBack 含 2=尚未發車、3=末班已駛離，非純方向） | `city=NewTaipeiOpen` |
+| 桃園市資料開放平台（opendata.tycg.gov.tw） | 路線資訊／線型／拓撲 XML 資源下載 | 免（測試檔案） | 2026-12-25 實測：路線資訊 469 條路線但無站序／座標／班距；線型僅 2 條、拓撲僅 104 條邊，非完整路網；「市區公車動態」資料集已下架（404）；文件主機 data.tycg.gov.tw DNS 無法解析。資料不足以做 GIS／即時／行程規劃，故**未串接**，不假裝即時 | 官方網站導向＋`city=Taoyuan`（TDX） |
 | 交通部 TDX 運輸資料流通服務 | `tdx.transportdata.tw/api/basic/v2/Bus/...` | 使用者自填 Client Id/Secret；訪客模式每 IP 每日 50 次 | 訪客模式實測取得臺北／新北／桃園／臺中／臺南／高雄／基隆／新竹／嘉義／宜蘭／花蓮／臺東／澎湖／金門／連江站牌，及臺北路線／即時位置／到站預估／班距；配額用盡後回 429/401（本平台如實顯示，不假造） | `city=Taipei`…`LienchiangCounty`、`InterCity`（公路客運） |
 | OpenStreetMap Nominatim | `nominatim.openstreetmap.org` | 免 | 地標／站名可定位（如台北101、桃園車站）；門牌地址常查無結果（如桃園市桃園區縣府路1號回空） | `GET /api/geocode`（另含站牌名稱比對） |
 
@@ -33,7 +35,8 @@ TDX 金鑰處理：使用者在頁面自填（只保存在頁面記憶體），�
 - **GIS 圖台**：國土測繪中心底圖＋OSM 疊加；視野內站牌、路線線形與站序、即時公車位置（可每 30 秒自動更新）；點地圖查附近站牌與各路線到站預估。
 - **路線／班次**：路線搜尋、起訖站、業者、首末班（去／返程）、尖離峰班距、票價、逐站到站預估、該路線即時車輛數。
 - **行程規劃**：輸入出發／到達地址、地標或站牌名（或地圖點選）＋出發時間＋鄰近半徑，快速搜尋直達與一次轉乘方案：鄰近站牌與步行距離、候車（即時預估或班距估算）、乘車站數與時間、預估到達時刻；首末班外會警告。
-- **全台範圍**：預設免金鑰臺北開放資料；填 TDX 金鑰後可切換 22 縣市市區公車與公路客運。
+- **全台範圍**：免金鑰臺北＋新北開放資料（縣市切換、GIS、路線、即時車輛、ETA、行程規劃共用同一介面）；填 TDX 金鑰後可切換 22 縣市市區公車與公路客運。
+- **22 縣市官方目錄**：「縣市目錄」分頁逐縣市標示免金鑰即時串接／需 TDX 金鑰／官方網站查詢，附官方連結（2026-12-25 對照公路局市區公車目錄逐一驗證；臺南 2384 站直接抓取被重置，連結為公路局目錄與臺南公共運輸處公布之官方網址）與一鍵載入該縣市資料集。
 - **匯出**：站牌 GeoJSON、路線 CSV。雙語介面（繁體中文／English）。
 
 ## 行程估算方法（誠實標示）
@@ -42,7 +45,8 @@ TDX 金鑰處理：使用者在頁面自填（只保存在頁面記憶體），�
 
 ## 限制
 
-- 免金鑰預設僅臺北核准路線；其他縣市需 TDX 金鑰（訪客模式配額極低，僅供試看）。
+- 免金鑰僅臺北與新北核准路線（兩者互有延伸路段，但皆非對方市區公車全集；跨雙北行程請分別查詢或用 TDX）。
+- 桃園開放資料實測不足以串接（見上表），桃園即時查詢請用官方網站或 TDX 金鑰；其他縣市需 TDX 金鑰（訪客模式配額極低，僅供試看），或用目錄中的官方網站。未授權縣市 API 不串接、不爬未公開 API。
 - 門牌地址定位受 OpenStreetMap 資料完整度限制；查無時請用地標、站牌名或地圖點選。
 - TDX 路線資料未含班距時，候車以預設值估算並標示來源。
 - 本平台為本機服務（127.0.0.1），未含帳號與雲端同步。
@@ -50,13 +54,42 @@ TDX 金鑰處理：使用者在頁面自填（只保存在頁面記憶體），�
 ## 開發
 
 ```bash
-cargo test            # 8 個單元測試（解析、規劃、班距、座標）
+cargo test            # 10 個單元測試（解析、規劃、班距、座標、目錄、ETA 方向）
 cargo build --release # binary 約 1.8 MB
 PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 # systemd socket activation 範例見 systemd/
 ```
 
 文件：[docs/API.md](docs/API.md)、[SKILL.md](SKILL.md)、[mcp/README.md](mcp/README.md)、[examples/](examples/)。
+
+## 涵蓋範圍表（22 縣市，2026-12-25 實測）
+
+狀態說明：**免金鑰即時串接**＝本平台直接載入即時車輛／ETA；**需 TDX 金鑰**＝在本平台填使用者自己的 TDX 金鑰查詢（不儲存），訪客模式配額極低；**官方網站查詢**＝下表官方連結（僅連結導向）。公路客運另以 `city=InterCity`（TDX）查詢。
+
+| 縣市 | 本平台 | 官方網站查詢 | 來源／即時性／限制 |
+|---|---|---|---|
+| 臺北市 | 免金鑰即時串接（`city=TaipeiOpen`） | [大臺北公車](https://ebus.gov.taipei/) | 免金鑰即時串接（臺北核准路線，含延伸新北路段） |
+| 新北市 | 免金鑰即時串接（`city=NewTaipeiOpen`） | [新北市政府公車動態資訊系統](https://e-bus.ntpc.gov.tw) | 免金鑰即時串接（新北核准路線，含延伸臺北路段） |
+| 桃園市 | 需 TDX 金鑰（`city=Taoyuan`） | [桃園市公車動態資訊系統](https://ebus.tycg.gov.tw/ebus/) | 桃園開放資料實測不足以串接（路線清單無站序座標、動態資料集已下架），請用官方網站或 TDX 金鑰 |
+| 臺中市 | 需 TDX 金鑰（`city=Taichung`） | [臺中即時公車動態資訊](https://citybus.taichung.gov.tw/) | 本平台需 TDX 金鑰；未授權不串接市府 API |
+| 臺南市 | 需 TDX 金鑰（`city=Tainan`） | [大臺南公車](https://2384.tainan.gov.tw/NewTNBusWeb/) | 本平台需 TDX 金鑰（臺南資料介接 TDX） |
+| 高雄市 | 需 TDX 金鑰（`city=Kaohsiung`） | [高雄市公車動態資訊](https://ibusplus.tbkc.gov.tw/routeSearch) | 本平台需 TDX 金鑰 |
+| 基隆市 | 需 TDX 金鑰（`city=Keelung`） | [基隆市公共汽車管理處](https://www.klcba.gov.tw/) | 本平台需 TDX 金鑰 |
+| 新竹市 | 需 TDX 金鑰（`city=Hsinchu`） | [竹塹交通資訊網](https://hisatisfy.hccg.gov.tw/ibusWeb/) | 本平台需 TDX 金鑰 |
+| 新竹縣 | 需 TDX 金鑰（`city=HsinchuCounty`） | [新竹縣智慧公車便民查詢網](https://ibus.hsinchu.gov.tw/) | 本平台需 TDX 金鑰 |
+| 苗栗縣 | 需 TDX 金鑰（`city=MiaoliCounty`） | [苗栗縣政府交通工務處](https://www.miaoli.gov.tw/public_works/) | 本平台需 TDX 金鑰；官方連結為主管機關頁 |
+| 彰化縣 | 需 TDX 金鑰（`city=ChanghuaCounty`） | [彰化公車-eBus動態資訊系統](https://chbus.chcg.gov.tw/) | 本平台需 TDX 金鑰 |
+| 南投縣 | 需 TDX 金鑰（`city=NantouCounty`） | [南投縣政府交通指南](https://www.nantou.gov.tw/big5/introduction-transportation_guide.php) | 本平台需 TDX 金鑰；官方連結為縣府交通指南 |
+| 雲林縣 | 需 TDX 金鑰（`city=YunlinCounty`） | [雲林縣公車動態系統](https://ebus.yunlin.gov.tw/ibusWeb/) | 本平台需 TDX 金鑰 |
+| 嘉義縣 | 需 TDX 金鑰（`city=ChiayiCounty`） | [嘉義縣公共汽車管理處](https://bus.cyhg.gov.tw/Default.aspx) | 本平台需 TDX 金鑰 |
+| 嘉義市 | 需 TDX 金鑰（`city=Chiayi`） | [嘉義市政府交通處](https://traffic.chiayi.gov.tw/cp.aspx?n=4138#bus-timely) | 本平台需 TDX 金鑰 |
+| 屏東縣 | 需 TDX 金鑰（`city=PingtungCounty`） | [屏東縣政府即時交通資訊網](https://ebus.pthg.gov.tw/) | 本平台需 TDX 金鑰 |
+| 宜蘭縣 | 需 TDX 金鑰（`city=YilanCounty`） | [宜蘭縣政府交通處](https://trp.e-land.gov.tw/) | 本平台需 TDX 金鑰；官方連結為主管機關頁 |
+| 花蓮縣 | 需 TDX 金鑰（`city=HualienCounty`） | [花蓮交通E點通](https://traffic.hl.gov.tw/) | 本平台需 TDX 金鑰 |
+| 臺東縣 | 需 TDX 金鑰（`city=TaitungCounty`） | [臺東縣觀光資訊網（交通）](https://tour.taitung.gov.tw/zh-tw/traffic/taitung) | 本平台需 TDX 金鑰 |
+| 澎湖縣 | 需 TDX 金鑰（`city=PenghuCounty`） | [澎湖縣政府公共車船管理處](https://www.penghu.gov.tw/phpto/index.jsp) | 本平台需 TDX 金鑰 |
+| 金門縣 | 需 TDX 金鑰（`city=KinmenCounty`） | [金門縣政府公共車船管理處](https://bus.kinmen.gov.tw/) | 本平台需 TDX 金鑰 |
+| 連江縣 | 需 TDX 金鑰（`city=LienchiangCounty`） | [縣營馬祖日報社網站（時刻表）](https://www.matsu-news.gov.tw) | 本平台需 TDX 金鑰；官方時刻表見馬祖日報社網站 |
 
 ---
 
@@ -72,13 +105,15 @@ Creator: HHHuang. License: MIT. No header logo, no bundled keys, no personal dat
 
 > **Unofficial.** Trip times are estimates, not an official timetable. Realtime positions and arrival estimates follow TDX/operator data; nothing is fabricated when live data is unavailable.
 
-A single Rust axum service (binds `127.0.0.1:8921`, embedded frontend, mimalloc, systemd socket activation with 600-second idle exit) providing a Taiwan-wide bus GIS map (stops, routes, headways), realtime bus positions, arrival estimates, nearby stops, and address-to-address trip planning with a departure time: suitable buses, nearby boarding/alighting stops, and estimated arrival time (direct plus one transfer).
+A single Rust axum service (binds `127.0.0.1:8921`, embedded frontend, mimalloc, systemd socket activation with 600-second idle exit) providing a Taiwan-wide bus GIS map (stops, routes, headways), realtime bus positions, arrival estimates, nearby stops, and address-to-address trip planning with a departure time: suitable buses, nearby boarding/alighting stops, and estimated arrival time (direct plus one transfer). Keyless realtime integration covers Taipei and New Taipei (New Taipei added in v1.1.0); all 22 cities/counties also have an official-link directory (County Directory tab / `GET /api/directory`), and other counties need a user-supplied TDX key here or their official website.
 
 ## Data sources (verified 2026-12-25)
 
 | Source | Upstream | Key | Verified result | API |
 |---|---|---|---|---|
 | Taipei City bus open data (data.taipei) | `tcgbusfs.blob.core.windows.net/blobbus/GetStop.gz` and siblings | None | HTTP 200: 28,798 stop-on-route rows, 416 routes, 5,377 stations; 791 route rows; 1,449 realtime buses; 29,415 ETA rows. Taipei-licensed routes including extensions into New Taipei; not the full New Taipei city network | `city=TaipeiOpen` (default) |
+| New Taipei City bus open data (data.ntpc.gov.tw) | `tcgbusfs.blob.core.windows.net/ntpcbus/GetStop.gz` and siblings, same schema as Taipei | None | Verified 2026-12-25 18:41, HTTP 200: 33,435 stop-on-route rows, 640 routes, 8,799 stations; 1,122 route rows; 1,177 realtime buses; 34,481 ETA rows. New Taipei-licensed routes including extensions into Taipei; not the full Taipei network. ETA direction is derived from the stop-on-route record (upstream GoBack also encodes not-departed / last-bus-departed) | `city=NewTaipeiOpen` |
+| Taoyuan open data platform (opendata.tycg.gov.tw) | Route-info / shape / topology XML resource downloads | None for the tested files | Verified 2026-12-25: 469 routes with no stop sequence, coordinates or headways; only 2 shapes and 104 topology edges (not the full network); the city-bus dynamic dataset was removed (HTTP 404); the data.tycg.gov.tw doc host did not resolve in DNS. Insufficient for GIS/realtime/planning, so **not integrated** | Official-site link plus `city=Taoyuan` (TDX) |
 | MOTC TDX transport data service | `tdx.transportdata.tw/api/basic/v2/Bus/...` | User-supplied Client Id/Secret; guest mode 50 requests/day/IP | Guest mode returned stops for Taipei, New Taipei, Taoyuan, Taichung, Tainan, Kaohsiung, Keelung, Hsinchu, Chiayi, Yilan, Hualien, Taitung, Penghu, Kinmen and Lienchiang, plus Taipei routes, realtime positions, arrival estimates and headways; HTTP 429/401 after the quota, shown honestly | `city=Taipei` ... `LienchiangCounty`, `InterCity` |
 | OpenStreetMap Nominatim | `nominatim.openstreetmap.org` | None | Landmarks and station names resolve; many house-number addresses return no result | `GET /api/geocode` (plus stop-name matching) |
 
@@ -91,7 +126,8 @@ Static data is cached for 6 hours; realtime positions and ETAs for 30 seconds. U
 - **GIS map**: NLSC basemap with an OSM overlay; stops in view, route geometry and stop sequence, realtime bus positions (optional 30-second auto-refresh); click the map for nearby stops with per-route arrival estimates.
 - **Routes and headways**: route search, terminals, operator, first/last bus (both directions), peak/off-peak headway, fare, per-stop arrival estimates, live bus count per route.
 - **Trip planner**: origin/destination address, landmark or stop name (or map clicks) plus departure time and nearby-stop radius; direct and one-transfer options with walking distance, wait (live ETA or headway estimate), stops passed, ride time and estimated arrival clock; warnings outside first/last bus hours.
-- **Nationwide**: no-key Taipei open data by default; with a TDX key, all 22 cities/counties plus intercity highway buses.
+- **Nationwide**: keyless Taipei and New Taipei open data (shared city switch, GIS, routes, live buses, ETAs and trip planner); with a TDX key, all 22 cities/counties plus intercity highway buses.
+- **22-county official directory**: the County Directory tab labels each county as keyless realtime / TDX key required / official website, with official links (verified 2026-12-25 against the MOTC Highway Bureau city-bus directory, fetched individually; the Tainan 2384 site reset direct fetches, and its URL is the one published by that directory and the Tainan Public Transportation Office) and one-click dataset loading.
 - **Export**: stops GeoJSON and routes CSV. Bilingual UI (Traditional Chinese / English).
 
 ## Estimation method (labelled honestly)
@@ -100,7 +136,8 @@ Walking at 80 m/min with a 1.2 path factor; waiting from the live arrival estima
 
 ## Limitations
 
-- The no-key default covers Taipei-licensed routes only; other cities need a TDX key (guest quota is tiny, for preview only).
+- Keyless coverage is Taipei- and New Taipei-licensed routes only (each extends into the other city, but neither is the other's full network; query both, or use TDX, for cross-city trips).
+- Taoyuan open data tested insufficient for integration (see table above); use its official site or a TDX key for realtime Taoyuan data. Other counties need a TDX key (guest quota is tiny, for preview only) or their official website from the directory. Unauthorized city APIs are not integrated and undocumented APIs are not scraped.
 - House-number geocoding depends on OpenStreetMap coverage; use a landmark, a stop name, or a map click when it fails.
 - When TDX route data has no headway, waiting time uses a labelled default.
 - Local service only (127.0.0.1); no accounts or cloud sync.
@@ -108,7 +145,7 @@ Walking at 80 m/min with a 1.2 path factor; waiting from the live arrival estima
 ## Development
 
 ```bash
-cargo test            # 8 unit tests (parsing, planning, headway, geo)
+cargo test            # 10 unit tests (parsing, planning, headway, geo, directory, ETA direction)
 cargo build --release # ~1.8 MB binary
 PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 # systemd socket activation units are in systemd/
@@ -116,8 +153,31 @@ PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 
 Docs: [docs/API.md](docs/API.md), [SKILL.md](SKILL.md), [mcp/README.md](mcp/README.md), [examples/](examples/).
 
-## 資料涵蓋範圍 / Data coverage
+## Coverage table (22 cities/counties, verified 2026-12-25)
 
-- 免金鑰預設僅臺北即時資料（416 路線、5,377 站位、即時車輛）。
-- 全台各縣市路線/站牌/即時位置需 TDX 金鑰（使用者自填、不儲存）；訪客配額用盡時誠實顯示錯誤。
-- Keyless default covers Taipei only. Nationwide coverage requires a user-supplied TDX key (never stored).
+Status key: **Keyless realtime** = this platform loads live buses/ETAs directly; **TDX key required** = query here with your own TDX key (never stored; guest quota is tiny); **Official website** = the official link below (link only). Intercity highway buses use `city=InterCity` (TDX).
+
+| City / County | In this platform | Official website | Source / realtime / limitation |
+|---|---|---|---|
+| Taipei City | Keyless realtime (`city=TaipeiOpen`) | [Official site](https://ebus.gov.taipei/) | Keyless realtime integration (Taipei-licensed routes, incl. extensions into New Taipei) |
+| New Taipei City | Keyless realtime (`city=NewTaipeiOpen`) | [Official site](https://e-bus.ntpc.gov.tw) | Keyless realtime integration (New Taipei-licensed routes, incl. extensions into Taipei) |
+| Taoyuan City | TDX key required (`city=Taoyuan`) | [Official site](https://ebus.tycg.gov.tw/ebus/) | Taoyuan open data tested insufficient for integration (route list without stop coordinates; dynamic dataset removed); use the official site or a TDX key |
+| Taichung City | TDX key required (`city=Taichung`) | [Official site](https://citybus.taichung.gov.tw/) | TDX key in this platform; city API not integrated without authorization |
+| Tainan City | TDX key required (`city=Tainan`) | [Official site](https://2384.tainan.gov.tw/NewTNBusWeb/) | TDX key in this platform (Tainan data feeds TDX) |
+| Kaohsiung City | TDX key required (`city=Kaohsiung`) | [Official site](https://ibusplus.tbkc.gov.tw/routeSearch) | TDX key in this platform |
+| Keelung City | TDX key required (`city=Keelung`) | [Official site](https://www.klcba.gov.tw/) | TDX key in this platform |
+| Hsinchu City | TDX key required (`city=Hsinchu`) | [Official site](https://hisatisfy.hccg.gov.tw/ibusWeb/) | TDX key in this platform |
+| Hsinchu County | TDX key required (`city=HsinchuCounty`) | [Official site](https://ibus.hsinchu.gov.tw/) | TDX key in this platform |
+| Miaoli County | TDX key required (`city=MiaoliCounty`) | [Official site](https://www.miaoli.gov.tw/public_works/) | TDX key in this platform; official link is the authority page |
+| Changhua County | TDX key required (`city=ChanghuaCounty`) | [Official site](https://chbus.chcg.gov.tw/) | TDX key in this platform |
+| Nantou County | TDX key required (`city=NantouCounty`) | [Official site](https://www.nantou.gov.tw/big5/introduction-transportation_guide.php) | TDX key in this platform; official link is the county transport guide |
+| Yunlin County | TDX key required (`city=YunlinCounty`) | [Official site](https://ebus.yunlin.gov.tw/ibusWeb/) | TDX key in this platform |
+| Chiayi County | TDX key required (`city=ChiayiCounty`) | [Official site](https://bus.cyhg.gov.tw/Default.aspx) | TDX key in this platform |
+| Chiayi City | TDX key required (`city=Chiayi`) | [Official site](https://traffic.chiayi.gov.tw/cp.aspx?n=4138#bus-timely) | TDX key in this platform |
+| Pingtung County | TDX key required (`city=PingtungCounty`) | [Official site](https://ebus.pthg.gov.tw/) | TDX key in this platform |
+| Yilan County | TDX key required (`city=YilanCounty`) | [Official site](https://trp.e-land.gov.tw/) | TDX key in this platform; official link is the authority page |
+| Hualien County | TDX key required (`city=HualienCounty`) | [Official site](https://traffic.hl.gov.tw/) | TDX key in this platform |
+| Taitung County | TDX key required (`city=TaitungCounty`) | [Official site](https://tour.taitung.gov.tw/zh-tw/traffic/taitung) | TDX key in this platform |
+| Penghu County | TDX key required (`city=PenghuCounty`) | [Official site](https://www.penghu.gov.tw/phpto/index.jsp) | TDX key in this platform |
+| Kinmen County | TDX key required (`city=KinmenCounty`) | [Official site](https://bus.kinmen.gov.tw/) | TDX key in this platform |
+| Lienchiang County | TDX key required (`city=LienchiangCounty`) | [Official site](https://www.matsu-news.gov.tw) | TDX key in this platform; official timetable via the Matsu Daily News site |

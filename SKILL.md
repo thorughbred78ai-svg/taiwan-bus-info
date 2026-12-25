@@ -1,6 +1,6 @@
 ---
 name: taiwan-bus-info
-description: 台灣公車資訊平台（Rust axum, 127.0.0.1:8921）：GIS 站牌/路線/班次、即時公車位置、到站預估、附近站牌、地址到地址行程規劃。免金鑰預設臺北開放資料；全台 22 縣市+公路客運需使用者自填 TDX 金鑰（不儲存）。Use for Taiwan bus stops, routes, realtime positions, arrival estimates and trip planning.
+description: 台灣公車資訊平台（Rust axum, 127.0.0.1:8921）：GIS 站牌/路線/班次、即時公車位置、到站預估、附近站牌、地址到地址行程規劃。免金鑰臺北＋新北開放資料；22 縣市官方連結目錄；其餘縣市+公路客運需使用者自填 TDX 金鑰（不儲存）。Use for Taiwan bus stops, routes, realtime positions, arrival estimates and trip planning.
 ---
 
 # 台灣公車資訊平台 / Taiwan Bus Information Platform
@@ -19,6 +19,14 @@ cargo run --release   # http://127.0.0.1:8921
 - `city=TaipeiOpen`（預設，免金鑰）：臺北市公車動態開放資料
   （tcgbusfs.blob.core.windows.net/blobbus/）。實測站序 28,798 列、416 路線、
   5,377 站位、即時車輛約 1,449 輛、ETA 29,415 列。僅臺北核准路線。
+- `city=NewTaipeiOpen`（免金鑰，v1.1.0）：新北市公車動態開放資料
+  （tcgbusfs.blob.core.windows.net/ntpcbus/，同型態 .gz）。2026-12-25 實測
+  站序 33,435 列、640 路線、8,799 站位、即時車輛 1,177 輛、ETA 34,481 列。
+  僅新北核准路線（含延伸臺北路段）。
+- 桃園開放資料實測不足以串接（469 路線無站序座標、線型 2 條、動態資料集
+  已下架），未串接；用官方網站 ebus.tycg.gov.tw 或 TDX。
+- `GET /api/directory`：22 縣市官方查詢目錄（免金鑰即時／需 TDX 金鑰／
+  官方網站），連結 2026-12-25 逐一驗證。
 - `city=Taipei|NewTaipei|Taoyuan|...|LienchiangCounty|InterCity`：交通部 TDX。
   使用者自填 Client Id/Secret（頁面記憶體或環境變數
   `TDX_CLIENT_ID`/`TDX_CLIENT_SECRET`），只換 token、不儲存不記錄。
@@ -27,7 +35,8 @@ cargo run --release   # http://127.0.0.1:8921
 
 ## 常用 API / API
 
-- `GET /api/summary?city=TaipeiOpen` 筆數彙總
+- `GET /api/directory` 22 縣市官方目錄
+- `GET /api/summary?city=TaipeiOpen`（或 `NewTaipeiOpen`）筆數彙總
 - `GET /api/routes?city=&q=307` 路線/班次
 - `GET /api/route?city=&route_id=` 雙向站序＋逐站 ETA＋即時車輛
 - `GET /api/realtime?city=&route_id=` 即時位置

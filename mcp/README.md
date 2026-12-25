@@ -8,6 +8,7 @@ tools directly.
 
 | MCP tool | HTTP | 說明 / Description |
 |---|---|---|
+| `bus_directory` | `GET /api/directory` | 22 縣市官方目錄與查詢方式 |
 | `bus_summary` | `GET /api/summary?city=` | 路線/站牌/即時車輛筆數 |
 | `bus_routes` | `GET /api/routes?city=&q=` | 路線與班距搜尋 |
 | `bus_route_detail` | `GET /api/route?city=&route_id=` | 站序、逐站 ETA、即時車輛 |
@@ -17,10 +18,9 @@ tools directly.
 | `bus_plan` | `POST /api/plan` | 地址到地址行程規劃（估算） |
 
 TDX 金鑰若需使用，由 MCP client 以 `X-TDX-Client-Id` /
-`X-TDX-Client-Secret` 標頭傳入；本服務不儲存金鑰。預設 `city=TaipeiOpen`
-免金鑰。行程時間為估算，引用時須標示非官方時刻表。
+`X-TDX-Client-Secret` 標頭傳入；本服務不儲存金鑰。預設 `city=TaipeiOpen`，`city=NewTaipeiOpen` 亦免金鑰。行程時間為估算，引用時須標示非官方時刻表。
 
 If a TDX key is used, the MCP client passes it via the `X-TDX-Client-Id` /
-`X-TDX-Client-Secret` headers; this service never stores it. The default
-`city=TaipeiOpen` needs no key. Trip times are estimates and must be labelled
+`X-TDX-Client-Secret` headers; this service never stores it. The default `city=TaipeiOpen` and
+`city=NewTaipeiOpen` need no key. Trip times are estimates and must be labelled
 as unofficial when quoted.

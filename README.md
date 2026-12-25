@@ -115,3 +115,9 @@ PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 ```
 
 Docs: [docs/API.md](docs/API.md), [SKILL.md](SKILL.md), [mcp/README.md](mcp/README.md), [examples/](examples/).
+
+## 資料涵蓋範圍 / Data coverage
+
+- 免金鑰預設僅臺北即時資料（416 路線、5,377 站位、即時車輛）。
+- 全台各縣市路線/站牌/即時位置需 TDX 金鑰（使用者自填、不儲存）；訪客配額用盡時誠實顯示錯誤。
+- Keyless default covers Taipei only. Nationwide coverage requires a user-supplied TDX key (never stored).

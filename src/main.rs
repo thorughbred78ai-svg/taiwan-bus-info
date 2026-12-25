@@ -1,0 +1,1968 @@
+// 台灣公車資訊平台 / Taiwan Bus Information Platform
+// Creator: HHHuang. License: MIT.
+//
+// 資料來源（2026-12-25 實測）：
+//   1. 臺北市公車動態資訊開放資料（data.taipei，免金鑰）
+//      https://tcgbusfs.blob.core.windows.net/blobbus/GetStop.gz 等
+//      實測：GetStop 28,798 列（416 條路線、5,377 個站位）、GetRoute 791 列
+//      （416 條路線）、GetBusData 即時車輛 1,449 輛、GetEstimateTime 29,415 列，
+//      更新時間為當日即時。涵蓋臺北市政府核准路線（含延伸新北市路段），
+//      非新北市自有市區公車全集。
+//   2. 交通部 TDX 運輸資料流通服務（全台 22 縣市市區公車＋公路客運 InterCity）
+//      https://tdx.transportdata.tw/api/basic/v2/Bus/...
+//      實測：訪客模式（無金鑰）可讀基礎服務，但每 IP 每日上限 50 次，
+//      超限回 429/401；正式使用請使用者自填 TDX Client Id/Secret。
+//      金鑰只經本機服務換取 token（記憶體快取），不儲存、不記錄、不外傳
+//      至 TDX 以外任何地方；亦可用環境變數 TDX_CLIENT_ID/TDX_CLIENT_SECRET。
+//      實測訪客模式取得：臺北/新北/桃園/臺中/臺南/高雄/基隆/新竹/嘉義/
+//      宜蘭/花蓮/臺東/澎湖/金門/連江站牌、臺北路線/即時位置/到站預估/班距。
+//   3. 地址定位：OpenStreetMap Nominatim（免金鑰）。實測地標/站名可定位，
+//      門牌地址常查無結果——此時請改用地標、站牌名稱或地圖點選，不假造座標。
+//
+// 行程規劃為估算：步行 80m/min×1.2 路徑係數、候車用即時到站預估或班距/2、
+// 乘車以站序直線距離×1.25÷18km/h＋每站停靠 0.3 分。非官方時刻表，
+// 實際到達時間以業者/TDX 即時資訊為準。
+//
+// 上游抓取以系統 curl 子程序進行（與同系列專案一致）；靜態資料快取 6 小時、
+// 即時位置/到站預估快取 30 秒；抓取失敗保留舊資料並標 stale/error。
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Json, Response},
+    routing::{get, post},
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const INDEX: &str = include_str!("index.html");
+const STATIC_TTL_SECS: u64 = 6 * 3600;
+const REALTIME_TTL_SECS: u64 = 30;
+const TAIPEI_BASE: &str = "https://tcgbusfs.blob.core.windows.net/blobbus";
+const TDX_BASE: &str = "https://tdx.transportdata.tw/api/basic";
+const TDX_TOKEN_URL: &str =
+    "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token";
+const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const APP_UA: &str = "taiwan-bus-info/1.0 (open source; contact via GitHub)";
+
+// (code, zh, en, center lat, center lon)
+const CITIES: &[(&str, &str, &str, f64, f64)] = &[
+    ("TaipeiOpen", "臺北公車開放資料（免金鑰）", "Taipei open data (no key)", 25.033, 121.565),
+    ("Taipei", "臺北市（TDX）", "Taipei (TDX)", 25.033, 121.565),
+    ("NewTaipei", "新北市（TDX）", "New Taipei (TDX)", 25.012, 121.465),
+    ("Taoyuan", "桃園市（TDX）", "Taoyuan (TDX)", 24.994, 121.301),
+    ("Taichung", "臺中市（TDX）", "Taichung (TDX)", 24.138, 120.686),
+    ("Tainan", "臺南市（TDX）", "Tainan (TDX)", 22.999, 120.227),
+    ("Kaohsiung", "高雄市（TDX）", "Kaohsiung (TDX)", 22.627, 120.301),
+    ("Keelung", "基隆市（TDX）", "Keelung (TDX)", 25.128, 121.742),
+    ("Hsinchu", "新竹市（TDX）", "Hsinchu City (TDX)", 24.804, 120.971),
+    ("HsinchuCounty", "新竹縣（TDX）", "Hsinchu County (TDX)", 24.839, 121.012),
+    ("MiaoliCounty", "苗栗縣（TDX）", "Miaoli County (TDX)", 24.560, 120.821),
+    ("ChanghuaCounty", "彰化縣（TDX）", "Changhua County (TDX)", 24.052, 120.516),
+    ("NantouCounty", "南投縣（TDX）", "Nantou County (TDX)", 23.961, 120.972),
+    ("YunlinCounty", "雲林縣（TDX）", "Yunlin County (TDX)", 23.709, 120.431),
+    ("ChiayiCounty", "嘉義縣（TDX）", "Chiayi County (TDX)", 23.452, 120.255),
+    ("Chiayi", "嘉義市（TDX）", "Chiayi City (TDX)", 23.480, 120.449),
+    ("PingtungCounty", "屏東縣（TDX）", "Pingtung County (TDX)", 22.551, 120.549),
+    ("YilanCounty", "宜蘭縣（TDX）", "Yilan County (TDX)", 24.702, 121.737),
+    ("HualienCounty", "花蓮縣（TDX）", "Hualien County (TDX)", 23.973, 121.601),
+    ("TaitungCounty", "臺東縣（TDX）", "Taitung County (TDX)", 22.758, 121.144),
+    ("PenghuCounty", "澎湖縣（TDX）", "Penghu County (TDX)", 23.571, 119.579),
+    ("KinmenCounty", "金門縣（TDX）", "Kinmen County (TDX)", 24.437, 118.318),
+    ("LienchiangCounty", "連江縣（TDX）", "Lienchiang County (TDX)", 26.160, 119.951),
+    ("InterCity", "公路客運（TDX）", "Intercity highway bus (TDX)", 23.700, 120.900),
+];
+
+fn city_meta(code: &str) -> Option<&'static (&'static str, &'static str, &'static str, f64, f64)> {
+    CITIES.iter().find(|c| c.0 == code)
+}
+
+// ---------- model ----------
+
+#[derive(Clone, Debug, Serialize)]
+struct StopOnRoute {
+    stop_id: String,
+    station_id: String,
+    name_zh: String,
+    name_en: String,
+    lat: f64,
+    lon: f64,
+    address: String,
+    route_id: String,
+    direction: i64, // 0 outbound, 1 return, 2 loop/unknown
+    seq: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RouteInfo {
+    route_id: String,
+    name_zh: String,
+    name_en: String,
+    departure_zh: String,
+    departure_en: String,
+    destination_zh: String,
+    destination_en: String,
+    operator_zh: String,
+    first_bus: String,  // "HH:MM" outbound (may be empty)
+    last_bus: String,
+    first_bus_back: String,
+    last_bus_back: String,
+    headway_text: String,
+    headway_avg_mins: Option<f64>,
+    ticket_zh: String,
+    ticket_en: String,
+    #[serde(skip)]
+    subroute_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BusPos {
+    plate: String,
+    route_id: String,
+    subroute_id: String,
+    route_name_zh: String,
+    direction: i64,
+    lat: f64,
+    lon: f64,
+    speed: f64,
+    azimuth: f64,
+    time: String,
+    duty: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Eta {
+    route_id: String,
+    stop_id: String,
+    direction: i64,
+    estimate_secs: Option<i64>,
+    status_code: i64,
+}
+
+#[derive(Clone)]
+struct Dataset {
+    city: String,
+    source: String, // taipei_open | tdx | tdx_guest
+    static_at: Instant,
+    static_time_text: String,
+    stops: Vec<StopOnRoute>,
+    routes: Vec<RouteInfo>,
+    realtime: Vec<BusPos>,
+    eta: Vec<Eta>,
+    realtime_at: Option<Instant>,
+    realtime_time_text: String,
+    error: String,
+    // (route_id, direction) -> indices into stops sorted by seq
+    index: HashMap<(String, i64), Vec<usize>>,
+}
+
+impl Dataset {
+    fn build_index(&mut self) {
+        let mut idx: HashMap<(String, i64), Vec<usize>> = HashMap::new();
+        for (i, s) in self.stops.iter().enumerate() {
+            idx.entry((s.route_id.clone(), s.direction)).or_default().push(i);
+        }
+        for v in idx.values_mut() {
+            v.sort_by_key(|&i| self.stops[i].seq);
+            v.dedup_by(|a, b| self.stops[*a].stop_id == self.stops[*b].stop_id && self.stops[*a].seq == self.stops[*b].seq);
+        }
+        self.index = idx;
+    }
+    fn route(&self, route_id: &str) -> Option<&RouteInfo> {
+        self.routes.iter().find(|r| r.route_id == route_id)
+    }
+    fn summary(&self) -> Value {
+        let stations: HashSet<&str> = self.stops.iter().map(|s| s.station_id.as_str()).filter(|s| !s.is_empty()).collect();
+        let names: HashSet<&str> = self.stops.iter().map(|s| s.name_zh.as_str()).collect();
+        json!({
+            "city": self.city,
+            "source": self.source,
+            "static_time": self.static_time_text,
+            "realtime_time": self.realtime_time_text,
+            "counts": {
+                "stop_on_route": self.stops.len(),
+                "stations": stations.len(),
+                "stop_names": names.len(),
+                "routes": self.routes.len(),
+                "realtime_buses": self.realtime.len(),
+                "eta_rows": self.eta.len(),
+            },
+            "error": self.error,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct App {
+    cache: Arc<Mutex<HashMap<String, Arc<Dataset>>>>,
+    tokens: Arc<Mutex<HashMap<u64, (String, Instant)>>>,
+    geocode_cache: Arc<Mutex<HashMap<String, Value>>>,
+}
+
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Minutes since midnight, Asia/Taipei (UTC+8, no DST).
+fn taipei_now_mins() -> i64 {
+    ((now_epoch() + 8 * 3600).rem_euclid(86400)) / 60
+}
+
+fn fmt_clock(total_mins: f64) -> String {
+    let m = total_mins.round() as i64;
+    let day = m.div_euclid(1440);
+    let mm = m.rem_euclid(1440);
+    if day > 0 {
+        format!("{:02}:{:02}+{}d", mm / 60, mm % 60, day)
+    } else {
+        format!("{:02}:{:02}", mm / 60, mm % 60)
+    }
+}
+
+fn parse_hhmm(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some((h, m)) = s.split_once(':') {
+        return Some(h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?);
+    }
+    if s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()) {
+        return Some(s[..2].parse::<i64>().ok()? * 60 + s[2..].parse::<i64>().ok()?);
+    }
+    None
+}
+
+fn fmt_hhmm4(s: &str) -> String {
+    match parse_hhmm(s) {
+        Some(m) => format!("{:02}:{:02}", m / 60, m % 60),
+        None => String::new(),
+    }
+}
+
+fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6_371_000.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * r * a.sqrt().asin()
+}
+
+/// Taipei headway code "0406" means every 4-6 minutes; "0715" = 7-15.
+fn parse_headway_code(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()) {
+        let a: f64 = s[..2].parse().ok()?;
+        let b: f64 = s[2..].parse().ok()?;
+        if a > 0.0 && b >= a {
+            return Some((a + b) / 2.0);
+        }
+    }
+    None
+}
+
+fn eta_label(code: i64) -> (&'static str, &'static str) {
+    // Taipei EstimateTime negative codes / TDX StopStatus share similar meaning.
+    match code {
+        -1 | 1 => ("尚未發車", "Not departed yet"),
+        -2 | 2 => ("交管不停靠", "Skipped due to traffic control"),
+        -3 | 3 => ("末班車已過", "Last bus has passed"),
+        -4 | 4 => ("今日未營運", "Not in service today"),
+        _ => ("無預估", "No estimate"),
+    }
+}
+
+// ---------- upstream fetch via curl ----------
+
+fn curl_config_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ")
+}
+
+/// Fetch URL with curl. Headers/post data go through a stdin config file so
+/// credentials never appear in the process argument list.
+async fn curl_fetch(url: &str, headers: &[(&str, &str)], post_data: Option<&str>, timeout_secs: u64) -> Result<(u16, Vec<u8>), String> {
+    let mut cfg = String::new();
+    cfg.push_str("silent\nshow-error\nlocation\n");
+    cfg.push_str(&format!("max-time = {}\n", timeout_secs));
+    cfg.push_str(&format!("user-agent = \"{}\"\n", curl_config_escape(BROWSER_UA)));
+    cfg.push_str("write-out = \"\\n__HTTP_STATUS__:%{http_code}\"\n");
+    for (k, v) in headers {
+        cfg.push_str(&format!("header = \"{}: {}\"\n", curl_config_escape(k), curl_config_escape(v)));
+    }
+    if let Some(data) = post_data {
+        cfg.push_str(&format!("data = \"{}\"\n", curl_config_escape(data)));
+    }
+    cfg.push_str(&format!("url = \"{}\"\n", curl_config_escape(url)));
+    let mut child = tokio::process::Command::new("curl")
+        .args(["-K", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl spawn failed: {e}"))?;
+    {
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes()).await;
+        }
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("curl wait failed: {e}"))?;
+    let mut body = out.stdout;
+    let marker = b"\n__HTTP_STATUS__:";
+    let mut status: u16 = 0;
+    if let Some(pos) = body.windows(marker.len()).rposition(|w| w == marker) {
+        let tail = String::from_utf8_lossy(&body[pos + marker.len()..]).trim().to_string();
+        status = tail.parse().unwrap_or(0);
+        body.truncate(pos);
+    }
+    if body.is_empty() && status == 0 {
+        return Err(format!(
+            "upstream empty response (curl exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok((status, body))
+}
+
+async fn curl_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, String> {
+    let (status, body) = curl_fetch(url, headers, None, 60).await?;
+    if status != 200 {
+        let text = String::from_utf8_lossy(&body);
+        let hint = if status == 429 || status == 401 {
+            " (TDX guest limit is 50 requests/day/IP; supply your own TDX Client Id/Secret)"
+        } else {
+            ""
+        };
+        return Err(format!("upstream HTTP {status}{hint}: {}", text.chars().take(200).collect::<String>()));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("upstream json parse: {e}"))
+}
+
+async fn curl_gzip_json(url: &str) -> Result<Value, String> {
+    let (status, body) = curl_fetch(url, &[], None, 90).await?;
+    if status != 200 {
+        return Err(format!("upstream HTTP {status} for {url}"));
+    }
+    let mut dec = flate2::read::GzDecoder::new(&body[..]);
+    let mut text = String::new();
+    dec.read_to_string(&mut text).map_err(|e| format!("gzip decode: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("upstream json parse: {e}"))
+}
+
+fn v_str(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+fn v_f64(v: &Value, key: &str) -> f64 {
+    match v.get(key) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+fn v_i64(v: &Value, key: &str) -> i64 {
+    match v.get(key) {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+fn name_pair(v: &Value, key: &str) -> (String, String) {
+    match v.get(key) {
+        Some(obj) => (v_str(obj, "Zh_tw"), v_str(obj, "En")),
+        None => (String::new(), String::new()),
+    }
+}
+
+// ---------- Taipei open data (no key) ----------
+
+fn parse_taipei_static(stop_json: &Value, route_json: &Value) -> (Vec<StopOnRoute>, Vec<RouteInfo>, String) {
+    let update = stop_json
+        .get("EssentialInfo")
+        .map(|e| v_str(e, "UpdateTime"))
+        .unwrap_or_default();
+    let mut stops = Vec::new();
+    if let Some(rows) = stop_json.get("BusInfo").and_then(|v| v.as_array()) {
+        for r in rows {
+            let lat = v_f64(r, "latitude");
+            let lon = v_f64(r, "longitude");
+            if lat == 0.0 || lon == 0.0 {
+                continue;
+            }
+            stops.push(StopOnRoute {
+                stop_id: v_str(r, "Id"),
+                station_id: v_str(r, "stopLocationId"),
+                name_zh: v_str(r, "nameZh"),
+                name_en: v_str(r, "nameEn"),
+                lat,
+                lon,
+                address: v_str(r, "address"),
+                route_id: v_str(r, "routeId"),
+                direction: v_i64(r, "goBack"),
+                seq: v_i64(r, "seqNo"),
+            });
+        }
+    }
+    let mut routes: Vec<RouteInfo> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    if let Some(rows) = route_json.get("BusInfo").and_then(|v| v.as_array()) {
+        for r in rows {
+            let rid = v_str(r, "Id");
+            let sub = v_str(r, "pathAttributeId");
+            if let Some(&i) = by_id.get(&rid) {
+                if !sub.is_empty() && !routes[i].subroute_ids.contains(&sub) {
+                    routes[i].subroute_ids.push(sub);
+                }
+                // Fill fields the first variant may lack (e.g. headway).
+                if routes[i].headway_avg_mins.is_none() {
+                    let peak = parse_headway_code(&v_str(r, "peakHeadway"));
+                    let off = parse_headway_code(&v_str(r, "offPeakHeadway"));
+                    routes[i].headway_avg_mins = match (peak, off) {
+                        (Some(a), Some(b)) => Some((a + b) / 2.0),
+                        (a, b) => a.or(b),
+                    };
+                }
+                if routes[i].headway_text.is_empty() && !v_str(r, "headwayDesc").is_empty() {
+                    routes[i].headway_text = v_str(r, "headwayDesc");
+                }
+                if routes[i].first_bus.is_empty() {
+                    routes[i].first_bus = fmt_hhmm4(&v_str(r, "goFirstBusTime"));
+                }
+                if routes[i].last_bus.is_empty() {
+                    routes[i].last_bus = fmt_hhmm4(&v_str(r, "goLastBusTime"));
+                }
+                continue;
+            }
+            let peak = parse_headway_code(&v_str(r, "peakHeadway"));
+            let off = parse_headway_code(&v_str(r, "offPeakHeadway"));
+            let headway_avg = match (peak, off) {
+                (Some(a), Some(b)) => Some((a + b) / 2.0),
+                (a, b) => a.or(b),
+            };
+            let headway_text = {
+                let p = v_str(r, "peakHeadway");
+                let o = v_str(r, "offPeakHeadway");
+                let desc = v_str(r, "headwayDesc");
+                let mut t = String::new();
+                if p.len() == 4 {
+                    t.push_str(&format!("尖峰 {}-{} 分", &p[..2], &p[2..]));
+                }
+                if o.len() == 4 {
+                    if !t.is_empty() { t.push_str("；"); }
+                    t.push_str(&format!("離峰 {}-{} 分", &o[..2], &o[2..]));
+                }
+                if !desc.is_empty() {
+                    if !t.is_empty() { t.push_str("；"); }
+                    t.push_str(&desc);
+                }
+                t
+            };
+            by_id.insert(rid.clone(), routes.len());
+            routes.push(RouteInfo {
+                route_id: rid,
+                name_zh: v_str(r, "nameZh"),
+                name_en: v_str(r, "nameEn"),
+                departure_zh: v_str(r, "departureZh"),
+                departure_en: v_str(r, "departureEn"),
+                destination_zh: v_str(r, "destinationZh"),
+                destination_en: v_str(r, "destinationEn"),
+                operator_zh: v_str(r, "providerName"),
+                first_bus: fmt_hhmm4(&v_str(r, "goFirstBusTime")),
+                last_bus: fmt_hhmm4(&v_str(r, "goLastBusTime")),
+                first_bus_back: fmt_hhmm4(&v_str(r, "backFirstBusTime")),
+                last_bus_back: fmt_hhmm4(&v_str(r, "backLastBusTime")),
+                headway_text,
+                headway_avg_mins: headway_avg,
+                ticket_zh: v_str(r, "ticketPriceDescriptionZh"),
+                ticket_en: v_str(r, "ticketPriceDescriptionEn"),
+                subroute_ids: if sub.is_empty() { vec![] } else { vec![sub] },
+            });
+        }
+    }
+    routes.sort_by(|a, b| a.name_zh.cmp(&b.name_zh));
+    (stops, routes, update)
+}
+
+fn parse_taipei_realtime(bus_json: &Value, eta_json: &Value, sub_to_route: &HashMap<String, String>) -> (Vec<BusPos>, Vec<Eta>, String) {
+    let update = bus_json
+        .get("EssentialInfo")
+        .map(|e| v_str(e, "UpdateTime"))
+        .unwrap_or_default();
+    let mut buses = Vec::new();
+    if let Some(rows) = bus_json.get("BusInfo").and_then(|v| v.as_array()) {
+        for r in rows {
+            let lat = v_f64(r, "Latitude");
+            let lon = v_f64(r, "Longitude");
+            if lat == 0.0 || lon == 0.0 {
+                continue;
+            }
+            let sub = v_str(r, "RouteID");
+            let route_id = sub_to_route.get(&sub).cloned().unwrap_or_else(|| sub.clone());
+            buses.push(BusPos {
+                plate: v_str(r, "BusID"),
+                route_id,
+                subroute_id: sub,
+                route_name_zh: String::new(),
+                direction: v_i64(r, "GoBack"),
+                lat,
+                lon,
+                speed: v_f64(r, "Speed"),
+                azimuth: v_f64(r, "Azimuth"),
+                time: v_str(r, "DataTime"),
+                duty: v_str(r, "DutyStatus"),
+            });
+        }
+    }
+    let mut eta = Vec::new();
+    if let Some(rows) = eta_json.get("BusInfo").and_then(|v| v.as_array()) {
+        for r in rows {
+            let est = v_i64(r, "EstimateTime");
+            eta.push(Eta {
+                route_id: v_str(r, "RouteID"),
+                stop_id: v_str(r, "StopID"),
+                direction: v_i64(r, "GoBack"),
+                estimate_secs: if est >= 0 { Some(est) } else { None },
+                status_code: if est >= 0 { 0 } else { est },
+            });
+        }
+    }
+    (buses, eta, update)
+}
+
+async fn load_taipei_static() -> Result<(Vec<StopOnRoute>, Vec<RouteInfo>, String), String> {
+    let stop_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetStop.gz")).await?;
+    let route_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetRoute.gz")).await?;
+    Ok(parse_taipei_static(&stop_json, &route_json))
+}
+
+async fn load_taipei_realtime(routes: &[RouteInfo]) -> Result<(Vec<BusPos>, Vec<Eta>, String), String> {
+    let mut sub_to_route: HashMap<String, String> = HashMap::new();
+    for r in routes {
+        for s in &r.subroute_ids {
+            sub_to_route.insert(s.clone(), r.route_id.clone());
+        }
+    }
+    let bus_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetBusData.gz")).await?;
+    let eta_json = curl_gzip_json(&format!("{TAIPEI_BASE}/GetEstimateTime.gz")).await?;
+    Ok(parse_taipei_realtime(&bus_json, &eta_json, &sub_to_route))
+}
+
+// ---------- TDX (user-supplied key, or guest with low quota) ----------
+
+fn fnv_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn tdx_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    let id = headers.get("x-tdx-client-id").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
+    let secret = headers.get("x-tdx-client-secret").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
+    if !id.is_empty() && !secret.is_empty() {
+        return Some((id, secret));
+    }
+    let env_id = std::env::var("TDX_CLIENT_ID").unwrap_or_default();
+    let env_secret = std::env::var("TDX_CLIENT_SECRET").unwrap_or_default();
+    if !env_id.trim().is_empty() && !env_secret.trim().is_empty() {
+        return Some((env_id.trim().to_string(), env_secret.trim().to_string()));
+    }
+    None
+}
+
+async fn tdx_token(app: &App, id: &str, secret: &str) -> Result<String, String> {
+    let key = fnv_hash(&format!("{id}\u{0}{secret}"));
+    {
+        let cache = app.tokens.lock().unwrap();
+        if let Some((tok, exp)) = cache.get(&key) {
+            if *exp > Instant::now() {
+                return Ok(tok.clone());
+            }
+        }
+    }
+    let form = format!(
+        "grant_type=client_credentials&client_id={}&client_secret={}",
+        url_encode(id),
+        url_encode(secret)
+    );
+    let (status, body) = curl_fetch(
+        TDX_TOKEN_URL,
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(&form),
+        30,
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!(
+            "TDX token HTTP {status}: {}",
+            String::from_utf8_lossy(&body).chars().take(200).collect::<String>()
+        ));
+    }
+    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("TDX token json: {e}"))?;
+    let tok = v_str(&v, "access_token");
+    if tok.is_empty() {
+        return Err("TDX token response has no access_token".to_string());
+    }
+    let expires = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(86400);
+    let ttl = Duration::from_secs(expires.saturating_sub(300).max(60));
+    app.tokens.lock().unwrap().insert(key, (tok.clone(), Instant::now() + ttl));
+    Ok(tok)
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn tdx_get(app: &App, headers: &HeaderMap, path: &str) -> Result<Value, String> {
+    let url = format!("{TDX_BASE}{path}");
+    match tdx_credentials(headers) {
+        Some((id, secret)) => {
+            let tok = tdx_token(app, &id, &secret).await?;
+            let auth = format!("Bearer {tok}");
+            curl_json(&url, &[("Authorization", &auth), ("Accept", "application/json")]).await
+        }
+        None => curl_json(&url, &[("Accept", "application/json")]).await,
+    }
+}
+
+fn tdx_path(city: &str, kind: &str) -> String {
+    // kind: Stop | Route | StopOfRoute | RealTimeByFrequency | EstimatedTimeOfArrival | Schedule
+    if city == "InterCity" {
+        format!("/v2/Bus/{kind}/InterCity?$top=100000&$format=JSON")
+    } else {
+        format!("/v2/Bus/{kind}/City/{city}?$top=100000&$format=JSON")
+    }
+}
+
+fn parse_tdx_static(stop_of_route: &Value, route_json: &Value) -> (Vec<StopOnRoute>, Vec<RouteInfo>, String) {
+    let mut stops = Vec::new();
+    let mut update = String::new();
+    if let Some(rows) = stop_of_route.as_array() {
+        for r in rows {
+            let route_id = v_str(r, "RouteUID");
+            let direction = v_i64(r, "Direction");
+            if update.is_empty() {
+                update = v_str(r, "UpdateTime");
+            }
+            if let Some(list) = r.get("Stops").and_then(|v| v.as_array()) {
+                for s in list {
+                    let pos = s.get("StopPosition").cloned().unwrap_or(json!({}));
+                    let lat = v_f64(&pos, "PositionLat");
+                    let lon = v_f64(&pos, "PositionLon");
+                    if lat == 0.0 || lon == 0.0 {
+                        continue;
+                    }
+                    let (name_zh, name_en) = name_pair(s, "StopName");
+                    stops.push(StopOnRoute {
+                        stop_id: v_str(s, "StopUID"),
+                        station_id: v_str(s, "StationID"),
+                        name_zh,
+                        name_en,
+                        lat,
+                        lon,
+                        address: String::new(),
+                        route_id: route_id.clone(),
+                        direction,
+                        seq: v_i64(s, "StopSequence"),
+                    });
+                }
+            }
+        }
+    }
+    let mut routes = Vec::new();
+    if let Some(rows) = route_json.as_array() {
+        for r in rows {
+            let (name_zh, name_en) = name_pair(r, "RouteName");
+            let (dep_zh, dep_en) = name_pair(r, "DepartureStopName");
+            let (dst_zh, dst_en) = name_pair(r, "DestinationStopName");
+            let operator = r
+                .get("Operators")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .map(|o| name_pair(o, "OperatorName").0)
+                .unwrap_or_default();
+            let mut first = String::new();
+            let mut last = String::new();
+            let mut first_back = String::new();
+            let mut last_back = String::new();
+            let mut subs = Vec::new();
+            if let Some(list) = r.get("SubRoutes").and_then(|v| v.as_array()) {
+                for s in list {
+                    subs.push(v_str(s, "SubRouteUID"));
+                    let dir = v_i64(s, "Direction");
+                    let f = fmt_hhmm4(&v_str(s, "FirstBusTime"));
+                    let l = fmt_hhmm4(&v_str(s, "LastBusTime"));
+                    if dir == 1 {
+                        if first_back.is_empty() { first_back = f; }
+                        if last_back.is_empty() { last_back = l; }
+                    } else {
+                        if first.is_empty() { first = f; }
+                        if last.is_empty() { last = l; }
+                    }
+                }
+            }
+            routes.push(RouteInfo {
+                route_id: v_str(r, "RouteUID"),
+                name_zh,
+                name_en,
+                departure_zh: dep_zh,
+                departure_en: dep_en,
+                destination_zh: dst_zh,
+                destination_en: dst_en,
+                operator_zh: operator,
+                first_bus: first,
+                last_bus: last,
+                first_bus_back: first_back,
+                last_bus_back: last_back,
+                headway_text: String::new(),
+                headway_avg_mins: None,
+                ticket_zh: v_str(r, "TicketPriceDescription"),
+                ticket_en: String::new(),
+                subroute_ids: subs,
+            });
+        }
+    }
+    routes.sort_by(|a, b| a.name_zh.cmp(&b.name_zh));
+    (stops, routes, update)
+}
+
+fn parse_tdx_realtime(bus_json: &Value, eta_json: &Value) -> (Vec<BusPos>, Vec<Eta>, String) {
+    let mut buses = Vec::new();
+    let mut update = String::new();
+    if let Some(rows) = bus_json.as_array() {
+        for r in rows {
+            let pos = r.get("BusPosition").cloned().unwrap_or(json!({}));
+            let lat = v_f64(&pos, "PositionLat");
+            let lon = v_f64(&pos, "PositionLon");
+            if lat == 0.0 || lon == 0.0 {
+                continue;
+            }
+            if update.is_empty() {
+                update = v_str(r, "SrcUpdateTime");
+            }
+            buses.push(BusPos {
+                plate: v_str(r, "PlateNumb"),
+                route_id: v_str(r, "RouteUID"),
+                subroute_id: v_str(r, "SubRouteUID"),
+                route_name_zh: name_pair(r, "RouteName").0,
+                direction: v_i64(r, "Direction"),
+                lat,
+                lon,
+                speed: v_f64(r, "Speed"),
+                azimuth: v_f64(r, "Azimuth"),
+                time: v_str(r, "GPSTime"),
+                duty: v_str(r, "DutyStatus"),
+            });
+        }
+    }
+    let mut eta = Vec::new();
+    if let Some(rows) = eta_json.as_array() {
+        for r in rows {
+            let status = v_i64(r, "StopStatus");
+            let est = r.get("EstimateTime").and_then(|v| v.as_i64());
+            eta.push(Eta {
+                route_id: v_str(r, "RouteUID"),
+                stop_id: v_str(r, "StopUID"),
+                direction: v_i64(r, "Direction"),
+                estimate_secs: if status == 0 { est } else { None },
+                status_code: status,
+            });
+        }
+    }
+    (buses, eta, update)
+}
+
+async fn load_dataset(app: &App, headers: &HeaderMap, city: &str, want_realtime: bool) -> Result<Arc<Dataset>, String> {
+    if city_meta(city).is_none() {
+        return Err(format!("unknown city: {city}"));
+    }
+    let cached = {
+        let cache = app.cache.lock().unwrap();
+        cache.get(city).cloned()
+    };
+    let static_fresh = cached
+        .as_ref()
+        .map(|d| d.static_at.elapsed().as_secs() < STATIC_TTL_SECS)
+        .unwrap_or(false);
+    let realtime_fresh = cached
+        .as_ref()
+        .map(|d| d.realtime_at.map(|t| t.elapsed().as_secs() < REALTIME_TTL_SECS).unwrap_or(false))
+        .unwrap_or(false);
+    if static_fresh && (!want_realtime || realtime_fresh) {
+        return Ok(cached.unwrap());
+    }
+
+    let is_taipei_open = city == "TaipeiOpen";
+    let has_key = tdx_credentials(headers).is_some();
+    let mut error = String::new();
+
+    // Static part
+    let (stops, routes, static_time, source) = if static_fresh {
+        let d = cached.as_ref().unwrap();
+        (d.stops.clone(), d.routes.clone(), d.static_time_text.clone(), d.source.clone())
+    } else {
+        let loaded = if is_taipei_open {
+            load_taipei_static().await.map(|(s, r, t)| (s, r, t, "taipei_open".to_string()))
+        } else {
+            let sor = tdx_get(app, headers, &tdx_path(city, "StopOfRoute")).await;
+            match sor {
+                Ok(sor) => {
+                    let route_json = tdx_get(app, headers, &tdx_path(city, "Route")).await?;
+                    let (s, r, t) = parse_tdx_static(&sor, &route_json);
+                    Ok((s, r, t, if has_key { "tdx".to_string() } else { "tdx_guest".to_string() }))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match loaded {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(d) = &cached {
+                    // Keep stale static data, surface the error.
+                    let mut nd = (**d).clone();
+                    nd.error = e;
+                    let arc = Arc::new(nd);
+                    app.cache.lock().unwrap().insert(city.to_string(), arc.clone());
+                    return Ok(arc);
+                }
+                return Err(e);
+            }
+        }
+    };
+
+    // Realtime part
+    let (realtime, eta, realtime_time, realtime_at) = if want_realtime && !realtime_fresh {
+        let loaded = if is_taipei_open {
+            load_taipei_realtime(&routes).await
+        } else {
+            let bus = tdx_get(app, headers, &tdx_path(city, "RealTimeByFrequency")).await;
+            match bus {
+                Ok(bus) => {
+                    let eta_json = tdx_get(app, headers, &tdx_path(city, "EstimatedTimeOfArrival"))
+                        .await
+                        .unwrap_or(json!([]));
+                    Ok(parse_tdx_realtime(&bus, &eta_json))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match loaded {
+            Ok((b, e, t)) => (b, e, t, Some(Instant::now())),
+            Err(e) => {
+                error = e;
+                match &cached {
+                    Some(d) => (d.realtime.clone(), d.eta.clone(), d.realtime_time_text.clone(), d.realtime_at),
+                    None => (vec![], vec![], String::new(), None),
+                }
+            }
+        }
+    } else if let Some(d) = &cached {
+        (d.realtime.clone(), d.eta.clone(), d.realtime_time_text.clone(), d.realtime_at)
+    } else {
+        (vec![], vec![], String::new(), None)
+    };
+
+    let mut ds = Dataset {
+        city: city.to_string(),
+        source,
+        static_at: if static_fresh { cached.as_ref().unwrap().static_at } else { Instant::now() },
+        static_time_text: static_time,
+        stops,
+        routes,
+        realtime,
+        eta,
+        realtime_at,
+        realtime_time_text: realtime_time,
+        error,
+        index: HashMap::new(),
+    };
+    ds.build_index();
+    let arc = Arc::new(ds);
+    app.cache.lock().unwrap().insert(city.to_string(), arc.clone());
+    Ok(arc)
+}
+
+// ---------- trip planning (estimates, labelled as such) ----------
+
+#[derive(Clone, Debug, Deserialize)]
+struct PlanPoint {
+    lat: f64,
+    lon: f64,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PlanReq {
+    city: String,
+    from: PlanPoint,
+    to: PlanPoint,
+    #[serde(default)]
+    depart: String, // "HH:MM" Taipei; empty = now
+    #[serde(default)]
+    radius_m: Option<f64>,
+}
+
+fn nearby_stops(ds: &Dataset, lat: f64, lon: f64, radius: f64) -> Vec<(usize, f64)> {
+    let mut out: Vec<(usize, f64)> = ds
+        .stops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let d = haversine_m(lat, lon, s.lat, s.lon);
+            if d <= radius { Some((i, d)) } else { None }
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+fn ride_mins(ds: &Dataset, route_id: &str, direction: i64, from_seq: i64, to_seq: i64) -> Option<(f64, i64, f64)> {
+    let idx = ds.index.get(&(route_id.to_string(), direction))?;
+    let mut dist = 0.0;
+    let mut prev: Option<&StopOnRoute> = None;
+    let mut stops_passed = 0i64;
+    for &i in idx {
+        let s = &ds.stops[i];
+        if s.seq < from_seq || s.seq > to_seq {
+            continue;
+        }
+        if let Some(p) = prev {
+            dist += haversine_m(p.lat, p.lon, s.lat, s.lon);
+            stops_passed += 1;
+        }
+        prev = Some(s);
+    }
+    if prev.is_none() || stops_passed == 0 {
+        return None;
+    }
+    // Road factor 1.25, average bus speed 18 km/h, dwell 0.3 min/stop.
+    let mins = dist * 1.25 / 1000.0 / 18.0 * 60.0 + stops_passed as f64 * 0.3;
+    Some((mins, stops_passed, dist))
+}
+
+fn wait_estimate(ds: &Dataset, route_id: &str, stop_id: &str, direction: i64, depart_mins: i64, now_mins: i64) -> (f64, &'static str) {
+    // Live ETA only makes sense when departing around now.
+    if (depart_mins - now_mins).abs() <= 30 {
+        let mut best: Option<i64> = None;
+        for e in &ds.eta {
+            if e.route_id == route_id && e.stop_id == stop_id && e.direction == direction {
+                if let Some(secs) = e.estimate_secs {
+                    let wait = secs as f64 / 60.0 - (depart_mins - now_mins) as f64;
+                    if wait >= -1.0 {
+                        let w = wait.max(0.0) as i64;
+                        best = Some(best.map(|b| b.min(w)).unwrap_or(w));
+                    }
+                }
+            }
+        }
+        if let Some(w) = best {
+            return (w as f64, "eta");
+        }
+    }
+    if let Some(r) = ds.route(route_id) {
+        if let Some(h) = r.headway_avg_mins {
+            return (h / 2.0, "headway");
+        }
+    }
+    (8.0, "default")
+}
+
+fn service_warning(route: &RouteInfo, direction: i64, depart_mins: i64) -> String {
+    let (first, last) = if direction == 1 {
+        (&route.first_bus_back, &route.last_bus_back)
+    } else {
+        (&route.first_bus, &route.last_bus)
+    };
+    let mut w = String::new();
+    if let Some(f) = parse_hhmm(first) {
+        if depart_mins < f {
+            w = format!("before_first_bus {first}");
+        }
+    }
+    if let Some(l) = parse_hhmm(last) {
+        // Last bus times past midnight are stored as e.g. 00:30; treat <04:00 as next day.
+        let l2 = if l < 240 { l + 1440 } else { l };
+        if depart_mins > l2 {
+            w = format!("after_last_bus {last}");
+        }
+    }
+    w
+}
+
+fn leg_json(
+    ds: &Dataset,
+    route_id: &str,
+    direction: i64,
+    board: &StopOnRoute,
+    alight: &StopOnRoute,
+    depart_mins: i64,
+    now_mins: i64,
+) -> Option<Value> {
+    let (ride, stops_passed, dist) = ride_mins(ds, route_id, direction, board.seq, alight.seq)?;
+    let (wait, wait_source) = wait_estimate(ds, route_id, &board.stop_id, direction, depart_mins, now_mins);
+    let route = ds.route(route_id);
+    Some(json!({
+        "route_id": route_id,
+        "route_name_zh": route.map(|r| r.name_zh.clone()).unwrap_or_default(),
+        "route_name_en": route.map(|r| r.name_en.clone()).unwrap_or_default(),
+        "operator_zh": route.map(|r| r.operator_zh.clone()).unwrap_or_default(),
+        "direction": direction,
+        "towards_zh": if direction == 1 { route.map(|r| r.departure_zh.clone()).unwrap_or_default() } else { route.map(|r| r.destination_zh.clone()).unwrap_or_default() },
+        "towards_en": if direction == 1 { route.map(|r| r.departure_en.clone()).unwrap_or_default() } else { route.map(|r| r.destination_en.clone()).unwrap_or_default() },
+        "board_stop": {"stop_id": board.stop_id, "name_zh": board.name_zh, "name_en": board.name_en, "lat": board.lat, "lon": board.lon},
+        "alight_stop": {"stop_id": alight.stop_id, "name_zh": alight.name_zh, "name_en": alight.name_en, "lat": alight.lat, "lon": alight.lon},
+        "stops_passed": stops_passed,
+        "ride_distance_m": dist.round(),
+        "wait_mins": (wait * 10.0).round() / 10.0,
+        "wait_source": wait_source,
+        "ride_mins": (ride * 10.0).round() / 10.0,
+        "warning": route.map(|r| service_warning(r, direction, depart_mins)).unwrap_or_default(),
+    }))
+}
+
+fn plan_trips(ds: &Dataset, req: &PlanReq) -> Value {
+    let radius = req.radius_m.unwrap_or(800.0).clamp(200.0, 2000.0);
+    let now_mins = taipei_now_mins();
+    let depart_mins = parse_hhmm(&req.depart).unwrap_or(now_mins);
+    let origin = nearby_stops(ds, req.from.lat, req.from.lon, radius);
+    let dest = nearby_stops(ds, req.to.lat, req.to.lon, radius);
+
+    let walk_mins = |d: f64| d * 1.2 / 80.0;
+
+    // Direct options
+    let mut dest_by_route: HashMap<(String, i64), Vec<(usize, f64)>> = HashMap::new();
+    for &(i, d) in &dest {
+        let s = &ds.stops[i];
+        dest_by_route.entry((s.route_id.clone(), s.direction)).or_default().push((i, d));
+    }
+    let mut options: Vec<Value> = Vec::new();
+    let mut seen: HashSet<(String, i64, String, String)> = HashSet::new();
+    for &(oi, od) in origin.iter().take(400) {
+        let o = &ds.stops[oi];
+        if let Some(cands) = dest_by_route.get(&(o.route_id.clone(), o.direction)) {
+            for &(di, dd) in cands {
+                let dstop = &ds.stops[di];
+                if dstop.seq <= o.seq {
+                    continue;
+                }
+                let key = (o.route_id.clone(), o.direction, o.stop_id.clone(), dstop.stop_id.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                if let Some(leg) = leg_json(ds, &o.route_id, o.direction, o, dstop, depart_mins, now_mins) {
+                    let total = walk_mins(od) + leg["wait_mins"].as_f64().unwrap_or(0.0)
+                        + leg["ride_mins"].as_f64().unwrap_or(0.0) + walk_mins(dd);
+                    options.push(json!({
+                        "kind": "direct",
+                        "walk_from_m": od.round(),
+                        "walk_to_m": dd.round(),
+                        "walk_from_mins": (walk_mins(od) * 10.0).round() / 10.0,
+                        "walk_to_mins": (walk_mins(dd) * 10.0).round() / 10.0,
+                        "legs": [leg],
+                        "total_mins": (total * 10.0).round() / 10.0,
+                        "depart_clock": fmt_clock(depart_mins as f64),
+                        "arrive_clock": fmt_clock(depart_mins as f64 + total),
+                    }));
+                }
+            }
+        }
+    }
+    options.sort_by(|a, b| {
+        a["total_mins"].as_f64().partial_cmp(&b["total_mins"].as_f64()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Keep best option per route+direction for direct list.
+    let mut direct: Vec<Value> = Vec::new();
+    let mut route_seen: HashSet<String> = HashSet::new();
+    for o in options {
+        let leg = &o["legs"][0];
+        let key = format!("{}:{}", leg["route_id"].as_str().unwrap_or(""), leg["direction"]);
+        if route_seen.insert(key) {
+            direct.push(o);
+        }
+        if direct.len() >= 10 {
+            break;
+        }
+    }
+
+    // One-transfer options when direct choices are scarce.
+    let mut transfers: Vec<Value> = Vec::new();
+    if direct.len() < 5 {
+        // Destination route-directions indexed by station key of their stops
+        // that come before a destination stop.
+        let dest_routes: HashSet<(String, i64)> = dest_by_route.keys().cloned().collect();
+        // station_key -> Vec<(route,dir,stop_idx)> boarding points for dest routes
+        let mut board_points: HashMap<String, Vec<(String, i64, usize)>> = HashMap::new();
+        for (route_id, dir) in &dest_routes {
+            if let Some(idx) = ds.index.get(&(route_id.clone(), *dir)) {
+                // earliest destination seq on this route-direction
+                let min_dest_seq = dest_by_route
+                    .get(&(route_id.clone(), *dir))
+                    .map(|v| v.iter().map(|&(i, _)| ds.stops[i].seq).min().unwrap_or(i64::MAX))
+                    .unwrap_or(i64::MAX);
+                for &i in idx {
+                    let s = &ds.stops[i];
+                    if s.seq >= min_dest_seq {
+                        continue;
+                    }
+                    let key = if !s.station_id.is_empty() && s.station_id != "0" {
+                        format!("st:{}", s.station_id)
+                    } else {
+                        format!("nm:{}", s.name_zh)
+                    };
+                    board_points.entry(key).or_default().push((route_id.clone(), *dir, i));
+                }
+            }
+        }
+        let mut origin_routes: Vec<(String, i64, usize, f64)> = Vec::new();
+        let mut or_seen: HashSet<(String, i64)> = HashSet::new();
+        for &(oi, od) in &origin {
+            let o = &ds.stops[oi];
+            if or_seen.insert((o.route_id.clone(), o.direction)) {
+                origin_routes.push((o.route_id.clone(), o.direction, oi, od));
+            }
+            if origin_routes.len() >= 40 {
+                break;
+            }
+        }
+        let mut cand: Vec<Value> = Vec::new();
+        let mut t_seen: HashSet<String> = HashSet::new();
+        for (route_a, dir_a, oi, od) in &origin_routes {
+            let o = &ds.stops[*oi];
+            let idx_a = match ds.index.get(&(route_a.clone(), *dir_a)) {
+                Some(v) => v.clone(),
+                None => continue,
+            };
+            for &mi in &idx_a {
+                let m = &ds.stops[mi];
+                if m.seq <= o.seq {
+                    continue;
+                }
+                let key = if !m.station_id.is_empty() && m.station_id != "0" {
+                    format!("st:{}", m.station_id)
+                } else {
+                    format!("nm:{}", m.name_zh)
+                };
+                if let Some(points) = board_points.get(&key) {
+                    for (route_b, dir_b, bi) in points.iter().take(6) {
+                        if route_b == route_a {
+                            continue;
+                        }
+                        let bstop = &ds.stops[*bi];
+                        // destination stop on route B after boarding
+                        let dest_cands = match dest_by_route.get(&(route_b.clone(), *dir_b)) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        for &(di, dd) in dest_cands.iter().take(3) {
+                            let dstop = &ds.stops[di];
+                            if dstop.seq <= bstop.seq {
+                                continue;
+                            }
+                            let tkey = format!("{route_a}:{dir_a}>{route_b}:{dir_b}@{}", m.name_zh);
+                            if !t_seen.insert(tkey) {
+                                continue;
+                            }
+                            let leg1 = leg_json(ds, route_a, *dir_a, o, m, depart_mins, now_mins);
+                            let leg2 = leg_json(ds, route_b, *dir_b, bstop, dstop, depart_mins, now_mins);
+                            if let (Some(l1), Some(l2)) = (leg1, leg2) {
+                                let transfer_walk = haversine_m(m.lat, m.lon, bstop.lat, bstop.lon);
+                                let total = walk_mins(*od)
+                                    + l1["wait_mins"].as_f64().unwrap_or(0.0)
+                                    + l1["ride_mins"].as_f64().unwrap_or(0.0)
+                                    + walk_mins(transfer_walk)
+                                    + l2["wait_mins"].as_f64().unwrap_or(0.0)
+                                    + l2["ride_mins"].as_f64().unwrap_or(0.0)
+                                    + walk_mins(dd);
+                                cand.push(json!({
+                                    "kind": "transfer",
+                                    "walk_from_m": od.round(),
+                                    "walk_to_m": dd.round(),
+                                    "walk_from_mins": (walk_mins(*od) * 10.0).round() / 10.0,
+                                    "walk_to_mins": (walk_mins(dd) * 10.0).round() / 10.0,
+                                    "transfer_at_zh": m.name_zh,
+                                    "transfer_at_en": m.name_en,
+                                    "transfer_walk_m": transfer_walk.round(),
+                                    "legs": [l1, l2],
+                                    "total_mins": (total * 10.0).round() / 10.0,
+                                    "depart_clock": fmt_clock(depart_mins as f64),
+                                    "arrive_clock": fmt_clock(depart_mins as f64 + total),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cand.sort_by(|a, b| {
+            a["total_mins"].as_f64().partial_cmp(&b["total_mins"].as_f64()).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        transfers = cand.into_iter().take(5).collect();
+    }
+
+    let nearby_json = |list: &[(usize, f64)]| -> Vec<Value> {
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for &(i, d) in list {
+            let s = &ds.stops[i];
+            let key = format!("{}:{}", s.station_id, s.name_zh);
+            if seen_names.insert(key) {
+                out.push(json!({
+                    "stop_id": s.stop_id, "station_id": s.station_id,
+                    "name_zh": s.name_zh, "name_en": s.name_en,
+                    "lat": s.lat, "lon": s.lon, "address": s.address,
+                    "distance_m": d.round(),
+                }));
+            }
+            if out.len() >= 15 {
+                break;
+            }
+        }
+        out
+    };
+
+    json!({
+        "city": ds.city,
+        "source": ds.source,
+        "depart_clock": fmt_clock(depart_mins as f64),
+        "radius_m": radius,
+        "from": {"lat": req.from.lat, "lon": req.from.lon, "label": req.from.label},
+        "to": {"lat": req.to.lat, "lon": req.to.lon, "label": req.to.label},
+        "nearby_from": nearby_json(&origin),
+        "nearby_to": nearby_json(&dest),
+        "direct": direct,
+        "transfers": transfers,
+        "estimate_note": "walk 80m/min x1.2; wait from live ETA or headway/2; ride = stop-sequence distance x1.25 at 18km/h + 0.3min/stop dwell. Estimates only, not an official timetable.",
+        "realtime_time": ds.realtime_time_text,
+        "error": ds.error,
+    })
+}
+
+// ---------- API ----------
+
+fn err_response(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({"error": msg}))).into_response()
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": "1.0.0", "port": 8921}))
+}
+
+async fn cities_api() -> Json<Value> {
+    let cities: Vec<Value> = CITIES
+        .iter()
+        .map(|c| json!({"code": c.0, "name_zh": c.1, "name_en": c.2, "lat": c.3, "lon": c.4, "needs_key": c.0 != "TaipeiOpen"}))
+        .collect();
+    Json(json!({"cities": cities}))
+}
+
+async fn sources_api() -> Json<Value> {
+    Json(json!({
+        "sources": [
+            {
+                "id": "taipei_open",
+                "name_zh": "臺北市公車動態資訊開放資料（data.taipei）",
+                "name_en": "Taipei City bus open data (data.taipei)",
+                "url": "https://tcgbusfs.blob.core.windows.net/blobbus/",
+                "key": "none",
+                "verified": "2026-12-25: GetStop 28798 rows / 416 routes / 5377 stations, GetRoute 791 rows, GetBusData 1449 realtime buses, GetEstimateTime 29415 rows",
+                "scope_zh": "臺北市政府核准路線（含延伸新北市路段），非新北市自有市區公車全集",
+                "scope_en": "Taipei-licensed routes including extensions into New Taipei; not the full New Taipei city network"
+            },
+            {
+                "id": "tdx",
+                "name_zh": "交通部 TDX 運輸資料流通服務（全台市區公車＋公路客運）",
+                "name_en": "MOTC TDX transport data service (city buses nationwide + intercity)",
+                "url": "https://tdx.transportdata.tw/",
+                "key": "user-supplied Client Id/Secret (guest mode limited to 50 requests/day/IP)",
+                "verified": "2026-12-25 guest mode: stops for Taipei/NewTaipei/Taoyuan/Taichung/Tainan/Kaohsiung/Keelung/Hsinchu/Chiayi/Yilan/Hualien/Taitung/Penghu/Kinmen/Lienchiang; Taipei routes, realtime positions, arrival estimates and headways; then HTTP 429/401 after quota",
+                "scope_zh": "22 縣市市區公車與公路客運；金鑰由使用者自填，只經本機換 token，不儲存不記錄",
+                "scope_en": "22 cities/counties plus intercity; key supplied by the user, exchanged locally for a token, never stored or logged"
+            },
+            {
+                "id": "nominatim",
+                "name_zh": "OpenStreetMap Nominatim 地址定位",
+                "name_en": "OpenStreetMap Nominatim geocoding",
+                "url": "https://nominatim.openstreetmap.org/",
+                "key": "none",
+                "verified": "2026-12-25: landmarks and station names resolve; many house-number addresses return no result",
+                "scope_zh": "門牌地址常查無結果，請改用地標、站牌名稱或地圖點選",
+                "scope_en": "House-number addresses often return nothing; use a landmark, stop name, or map click"
+            }
+        ],
+        "cache": {"static_secs": STATIC_TTL_SECS, "realtime_secs": REALTIME_TTL_SECS},
+        "disclaimer_zh": "非官方發布。行程時間為估算，非官方時刻表；即時位置與到站預估以 TDX／業者公告為準。",
+        "disclaimer_en": "Unofficial. Trip times are estimates, not an official timetable; realtime positions and arrival estimates follow TDX/operator data."
+    }))
+}
+
+#[derive(Deserialize)]
+struct CityQuery {
+    #[serde(default = "default_city")]
+    city: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    route_id: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    bbox: String, // minLon,minLat,maxLon,maxLat
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    radius: Option<f64>,
+}
+fn default_city() -> String {
+    "TaipeiOpen".to_string()
+}
+
+async fn summary_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    match load_dataset(&app, &headers, &q.city, true).await {
+        Ok(ds) => Json(ds.summary()).into_response(),
+        Err(e) => err_response(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+async fn routes_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let ds = match load_dataset(&app, &headers, &q.city, false).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let query = q.q.trim().to_lowercase();
+    let limit = q.limit.unwrap_or(500).min(2000);
+    let routes: Vec<Value> = ds
+        .routes
+        .iter()
+        .filter(|r| {
+            query.is_empty()
+                || r.name_zh.to_lowercase().contains(&query)
+                || r.name_en.to_lowercase().contains(&query)
+                || r.departure_zh.contains(&q.q)
+                || r.destination_zh.contains(&q.q)
+        })
+        .take(limit)
+        .map(|r| serde_json::to_value(r).unwrap_or(json!({})))
+        .collect();
+    Json(json!({"city": ds.city, "source": ds.source, "total": ds.routes.len(), "routes": routes, "error": ds.error})).into_response()
+}
+
+async fn stops_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let ds = match load_dataset(&app, &headers, &q.city, false).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let limit = q.limit.unwrap_or(1000).min(5000);
+    let bbox: Option<(f64, f64, f64, f64)> = {
+        let parts: Vec<f64> = q.bbox.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if parts.len() == 4 { Some((parts[0], parts[1], parts[2], parts[3])) } else { None }
+    };
+    let query = q.q.trim().to_string();
+    // Deduplicate physical stations for map display.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<Value> = Vec::new();
+    for s in &ds.stops {
+        if !query.is_empty() && !s.name_zh.contains(&query) && !s.name_en.to_lowercase().contains(&query.to_lowercase()) {
+            continue;
+        }
+        if let Some((min_lon, min_lat, max_lon, max_lat)) = bbox {
+            if s.lon < min_lon || s.lon > max_lon || s.lat < min_lat || s.lat > max_lat {
+                continue;
+            }
+        }
+        let key = if !s.station_id.is_empty() && s.station_id != "0" {
+            format!("st:{}", s.station_id)
+        } else {
+            format!("{}:{:.5}:{:.5}", s.name_zh, s.lat, s.lon)
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(json!({
+            "stop_id": s.stop_id, "station_id": s.station_id,
+            "name_zh": s.name_zh, "name_en": s.name_en,
+            "lat": s.lat, "lon": s.lon, "address": s.address,
+        }));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Json(json!({"city": ds.city, "source": ds.source, "stops": out, "truncated": out.len() >= limit, "error": ds.error})).into_response()
+}
+
+async fn route_detail_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let ds = match load_dataset(&app, &headers, &q.city, true).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let route = match ds.route(&q.route_id) {
+        Some(r) => r.clone(),
+        None => return err_response(StatusCode::NOT_FOUND, "route not found"),
+    };
+    let mut directions: Vec<Value> = Vec::new();
+    for dir in [0i64, 1, 2] {
+        if let Some(idx) = ds.index.get(&(q.route_id.clone(), dir)) {
+            if idx.is_empty() {
+                continue;
+            }
+            let stops: Vec<Value> = idx
+                .iter()
+                .map(|&i| {
+                    let s = &ds.stops[i];
+                    let eta = ds
+                        .eta
+                        .iter()
+                        .find(|e| e.route_id == q.route_id && e.stop_id == s.stop_id && e.direction == dir);
+                    let (eta_secs, eta_status) = match eta {
+                        Some(e) => (e.estimate_secs, e.status_code),
+                        None => (None, 0),
+                    };
+                    let (label_zh, label_en) = eta_label(eta_status);
+                    json!({
+                        "stop_id": s.stop_id, "station_id": s.station_id, "seq": s.seq,
+                        "name_zh": s.name_zh, "name_en": s.name_en,
+                        "lat": s.lat, "lon": s.lon, "address": s.address,
+                        "eta_secs": eta_secs,
+                        "eta_status": eta_status,
+                        "eta_label_zh": if eta_secs.is_some() { String::new() } else { label_zh.to_string() },
+                        "eta_label_en": if eta_secs.is_some() { String::new() } else { label_en.to_string() },
+                    })
+                })
+                .collect();
+            directions.push(json!({"direction": dir, "stops": stops}));
+        }
+    }
+    let buses: Vec<Value> = ds
+        .realtime
+        .iter()
+        .filter(|b| b.route_id == q.route_id)
+        .map(|b| serde_json::to_value(b).unwrap_or(json!({})))
+        .collect();
+    Json(json!({
+        "city": ds.city, "source": ds.source,
+        "route": serde_json::to_value(&route).unwrap_or(json!({})),
+        "directions": directions,
+        "realtime_buses": buses,
+        "realtime_time": ds.realtime_time_text,
+        "error": ds.error,
+    }))
+    .into_response()
+}
+
+async fn realtime_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let ds = match load_dataset(&app, &headers, &q.city, true).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let limit = q.limit.unwrap_or(2000).min(5000);
+    let buses: Vec<Value> = ds
+        .realtime
+        .iter()
+        .filter(|b| q.route_id.is_empty() || b.route_id == q.route_id)
+        .take(limit)
+        .map(|b| {
+            let mut v = serde_json::to_value(b).unwrap_or(json!({}));
+            if b.route_name_zh.is_empty() {
+                if let Some(r) = ds.route(&b.route_id) {
+                    v["route_name_zh"] = json!(r.name_zh);
+                }
+            }
+            v
+        })
+        .collect();
+    Json(json!({
+        "city": ds.city, "source": ds.source,
+        "total": ds.realtime.len(), "buses": buses,
+        "realtime_time": ds.realtime_time_text, "error": ds.error,
+    }))
+    .into_response()
+}
+
+async fn nearby_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let (lat, lon) = match (q.lat, q.lon) {
+        (Some(a), Some(o)) => (a, o),
+        _ => return err_response(StatusCode::BAD_REQUEST, "lat and lon are required"),
+    };
+    let ds = match load_dataset(&app, &headers, &q.city, true).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let radius = q.radius.unwrap_or(800.0).clamp(100.0, 3000.0);
+    let list = nearby_stops(&ds, lat, lon, radius);
+    // Group by station, attach serving routes and soonest ETA per route.
+    let mut groups: Vec<Value> = Vec::new();
+    let mut pos: HashMap<String, usize> = HashMap::new();
+    for (i, dist) in list {
+        let s = &ds.stops[i];
+        let key = if !s.station_id.is_empty() && s.station_id != "0" {
+            format!("st:{}", s.station_id)
+        } else {
+            format!("{}:{:.5}:{:.5}", s.name_zh, s.lat, s.lon)
+        };
+        let gi = *pos.entry(key).or_insert_with(|| {
+            groups.push(json!({
+                "station_id": s.station_id, "name_zh": s.name_zh, "name_en": s.name_en,
+                "lat": s.lat, "lon": s.lon, "address": s.address,
+                "distance_m": dist.round(), "routes": [],
+            }));
+            groups.len() - 1
+        });
+        let route_name = ds.route(&s.route_id).map(|r| r.name_zh.clone()).unwrap_or_default();
+        let eta = ds.eta.iter().find(|e| e.route_id == s.route_id && e.stop_id == s.stop_id && e.direction == s.direction);
+        let entry = json!({
+            "route_id": s.route_id, "route_name_zh": route_name, "direction": s.direction,
+            "stop_id": s.stop_id,
+            "eta_secs": eta.and_then(|e| e.estimate_secs),
+            "eta_status": eta.map(|e| e.status_code).unwrap_or(0),
+        });
+        if let Some(arr) = groups[gi]["routes"].as_array_mut() {
+            if !arr.iter().any(|x| x["route_id"] == entry["route_id"] && x["direction"] == entry["direction"]) {
+                arr.push(entry);
+            }
+        }
+        if groups.len() >= 30 {
+            break;
+        }
+    }
+    Json(json!({"city": ds.city, "source": ds.source, "radius_m": radius, "stations": groups, "realtime_time": ds.realtime_time_text, "error": ds.error})).into_response()
+}
+
+async fn geocode_api(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let query = q.q.trim().to_string();
+    if query.is_empty() {
+        return err_response(StatusCode::BAD_REQUEST, "q is required");
+    }
+    // 1) Matching bus stops in the selected city dataset (exact local names).
+    let mut stop_matches: Vec<Value> = Vec::new();
+    if let Ok(ds) = load_dataset(&app, &headers, &q.city, false).await {
+        let mut seen: HashSet<String> = HashSet::new();
+        for s in &ds.stops {
+            if s.name_zh.contains(&query) || s.address.contains(&query) {
+                let key = format!("{}:{:.5}:{:.5}", s.name_zh, s.lat, s.lon);
+                if seen.insert(key) {
+                    stop_matches.push(json!({
+                        "label": format!("{}（站牌）", s.name_zh),
+                        "label_en": format!("{} (bus stop)", s.name_en),
+                        "lat": s.lat, "lon": s.lon, "kind": "bus_stop",
+                    }));
+                }
+            }
+            if stop_matches.len() >= 8 {
+                break;
+            }
+        }
+    }
+    // 2) Nominatim (cached).
+    let cache_key = query.to_lowercase();
+    let cached = { app.geocode_cache.lock().unwrap().get(&cache_key).cloned() };
+    let nominatim = match cached {
+        Some(v) => v,
+        None => {
+            let url = format!(
+                "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=tw&accept-language=zh-TW&q={}",
+                url_encode(&query)
+            );
+            let fetched = curl_fetch(&url, &[("Accept", "application/json")], None, 20).await;
+            // Nominatim policy: identify the application.
+            let _ = APP_UA;
+            let value = match fetched {
+                Ok((200, body)) => {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!([]));
+                    let mut out = Vec::new();
+                    if let Some(rows) = parsed.as_array() {
+                        for r in rows {
+                            out.push(json!({
+                                "label": v_str(r, "display_name"),
+                                "lat": v_f64(r, "lat"), "lon": v_f64(r, "lon"),
+                                "kind": "nominatim",
+                            }));
+                        }
+                    }
+                    json!(out)
+                }
+                Ok((status, _)) => json!({"error": format!("nominatim HTTP {status}")}),
+                Err(e) => json!({"error": e}),
+            };
+            app.geocode_cache.lock().unwrap().insert(cache_key, value.clone());
+            value
+        }
+    };
+    Json(json!({
+        "query": query,
+        "stop_matches": stop_matches,
+        "nominatim": nominatim,
+        "note_zh": "門牌地址在 OpenStreetMap 常查無結果；可改用地標、站牌名稱或地圖點選。",
+        "note_en": "House-number addresses often return no OpenStreetMap result; try a landmark, a stop name, or clicking the map.",
+    }))
+    .into_response()
+}
+
+async fn plan_api(State(app): State<App>, headers: HeaderMap, axum::Json(req): axum::Json<PlanReq>) -> Response {
+    let ds = match load_dataset(&app, &headers, &req.city, true).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    Json(plan_trips(&ds, &req)).into_response()
+}
+
+async fn stops_geojson(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let ds = match load_dataset(&app, &headers, &q.city, false).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let limit = q.limit.unwrap_or(5000).min(20000);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut features = Vec::new();
+    for s in &ds.stops {
+        let key = if !s.station_id.is_empty() && s.station_id != "0" {
+            format!("st:{}", s.station_id)
+        } else {
+            format!("{}:{:.5}:{:.5}", s.name_zh, s.lat, s.lon)
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        features.push(json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [s.lon, s.lat]},
+            "properties": {"stop_id": s.stop_id, "station_id": s.station_id, "name_zh": s.name_zh, "name_en": s.name_en, "address": s.address, "city": ds.city, "source": ds.source}
+        }));
+        if features.len() >= limit {
+            break;
+        }
+    }
+    let body = json!({"type": "FeatureCollection", "features": features}).to_string();
+    (
+        [(header::CONTENT_TYPE, "application/geo+json; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+async fn routes_csv(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
+    let ds = match load_dataset(&app, &headers, &q.city, false).await {
+        Ok(d) => d,
+        Err(e) => return err_response(StatusCode::BAD_GATEWAY, &e),
+    };
+    let mut out = String::from("route_id,name_zh,name_en,departure_zh,destination_zh,operator_zh,first_bus,last_bus,first_bus_back,last_bus_back,headway_text,city,source\n");
+    for r in &ds.routes {
+        out.push_str(&[
+            csv_escape(&r.route_id), csv_escape(&r.name_zh), csv_escape(&r.name_en),
+            csv_escape(&r.departure_zh), csv_escape(&r.destination_zh), csv_escape(&r.operator_zh),
+            csv_escape(&r.first_bus), csv_escape(&r.last_bus),
+            csv_escape(&r.first_bus_back), csv_escape(&r.last_bus_back),
+            csv_escape(&r.headway_text), csv_escape(&ds.city), csv_escape(&ds.source),
+        ].join(","));
+        out.push('\n');
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"routes.csv\""),
+        ],
+        out,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenReq {
+    client_id: String,
+    client_secret: String,
+}
+
+async fn tdx_check_api(State(app): State<App>, axum::Json(req): axum::Json<TokenReq>) -> Response {
+    // Validate user-supplied credentials by exchanging a token. The secret is
+    // used only for this exchange and the in-memory token cache; it is never
+    // stored on disk or logged.
+    match tdx_token(&app, req.client_id.trim(), req.client_secret.trim()).await {
+        Ok(_) => Json(json!({"ok": true, "note": "token obtained and cached in memory only"})).into_response(),
+        Err(e) => err_response(StatusCode::UNAUTHORIZED, &e),
+    }
+}
+
+// ---------- server bootstrap (socket activation + idle exit) ----------
+
+static LAST_ACTIVITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+async fn track_activity(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    LAST_ACTIVITY.store(now_epoch() as u64, std::sync::atomic::Ordering::Relaxed);
+    next.run(req).await
+}
+
+fn spawn_idle_exit() {
+    LAST_ACTIVITY.store(now_epoch() as u64, std::sync::atomic::Ordering::Relaxed);
+    let timeout: u64 = std::env::var("IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    if timeout == 0 {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(timeout.min(5).max(1)));
+        let last = LAST_ACTIVITY.load(std::sync::atomic::Ordering::Relaxed) as i64;
+        if now_epoch().saturating_sub(last) >= timeout as i64 {
+            println!("idle timeout ({timeout}s) reached, exiting");
+            std::process::exit(0);
+        }
+    });
+}
+
+async fn make_listener(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let listen_fds: i32 = std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if listen_fds >= 1 {
+        use std::os::unix::io::FromRawFd;
+        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(3) };
+        std_listener.set_nonblocking(true)?;
+        tokio::net::TcpListener::from_std(std_listener)
+    } else {
+        tokio::net::TcpListener::bind(addr).await
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let app_state = App {
+        cache: Arc::new(Mutex::new(HashMap::new())),
+        tokens: Arc::new(Mutex::new(HashMap::new())),
+        geocode_cache: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let app = Router::new()
+        .route("/", get(|| async { Html(INDEX) }))
+        .route("/api/health", get(health))
+        .route("/api/cities", get(cities_api))
+        .route("/api/sources", get(sources_api))
+        .route("/api/summary", get(summary_api))
+        .route("/api/routes", get(routes_api))
+        .route("/api/stops", get(stops_api))
+        .route("/api/route", get(route_detail_api))
+        .route("/api/realtime", get(realtime_api))
+        .route("/api/nearby", get(nearby_api))
+        .route("/api/geocode", get(geocode_api))
+        .route("/api/plan", post(plan_api))
+        .route("/api/tdx/check", post(tdx_check_api))
+        .route("/api/export/stops.geojson", get(stops_geojson))
+        .route("/api/export/routes.csv", get(routes_csv))
+        .with_state(app_state)
+        .layer(axum::middleware::from_fn(track_activity));
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8921);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    println!("taiwan-bus-info listening on http://{addr}");
+    spawn_idle_exit();
+    let listener = make_listener(&addr.to_string()).await.expect("bind listener");
+    axum::serve(listener, app).await.expect("serve");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cities_cover_taiwan() {
+        // TaipeiOpen + 22 TDX cities/counties + InterCity
+        assert_eq!(CITIES.len(), 24);
+        assert!(city_meta("Taoyuan").is_some());
+        assert!(city_meta("InterCity").is_some());
+        assert!(city_meta("Nowhere").is_none());
+    }
+
+    #[test]
+    fn headway_and_clock() {
+        assert_eq!(parse_headway_code("0406"), Some(5.0));
+        assert_eq!(parse_headway_code("0715"), Some(11.0));
+        assert_eq!(parse_headway_code(""), None);
+        assert_eq!(parse_hhmm("05:10"), Some(310));
+        assert_eq!(parse_hhmm("0510"), Some(310));
+        assert_eq!(fmt_clock(1500.0), "01:00+1d");
+        assert_eq!(fmt_hhmm4("2210"), "22:10");
+    }
+
+    #[test]
+    fn haversine_taipei_taoyuan() {
+        let d = haversine_m(25.0478, 121.5170, 24.9893, 121.3136);
+        assert!(d > 19_000.0 && d < 23_000.0, "d={d}");
+    }
+
+    #[test]
+    fn parse_taipei_sample() {
+        let stops = json!({"EssentialInfo": {"UpdateTime": "2026/12/25 17:42:55"}, "BusInfo": [
+            {"Id": 10000, "routeId": 10443, "nameZh": "蘆洲總站", "nameEn": "Luzhou Bus Terminal", "seqNo": 9, "longitude": "121.465804", "latitude": "25.089056", "goBack": "0", "address": "中正路333號", "stopLocationId": 3698}
+        ]});
+        let routes = json!({"BusInfo": [
+            {"Id": 10443, "providerName": "三重客運", "nameZh": "508", "nameEn": "508", "pathAttributeId": 104430, "departureZh": "蘆洲", "destinationZh": "大同", "goFirstBusTime": "0500", "goLastBusTime": "2210", "backFirstBusTime": "0500", "backLastBusTime": "2200", "peakHeadway": "0715", "offPeakHeadway": "1220", "headwayDesc": "", "ticketPriceDescriptionZh": "一段票", "ticketPriceDescriptionEn": "1 segment"},
+            {"Id": 10443, "providerName": "三重客運", "nameZh": "508", "nameEn": "508", "pathAttributeId": 104431, "departureZh": "蘆洲", "destinationZh": "大同", "goFirstBusTime": "0500", "goLastBusTime": "2210", "backFirstBusTime": "0500", "backLastBusTime": "2200", "peakHeadway": "0715", "offPeakHeadway": "1220", "headwayDesc": "", "ticketPriceDescriptionZh": "一段票", "ticketPriceDescriptionEn": "1 segment"}
+        ]});
+        let (stops, routes, update) = parse_taipei_static(&stops, &routes);
+        assert_eq!(stops.len(), 1);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].subroute_ids.len(), 2);
+        assert_eq!(routes[0].first_bus, "05:00");
+        assert!(routes[0].headway_avg_mins.unwrap() > 10.0);
+        assert_eq!(update, "2026/12/25 17:42:55");
+    }
+
+    #[test]
+    fn parse_tdx_sample() {
+        let sor = json!([{
+            "RouteUID": "TAO101", "Direction": 0, "UpdateTime": "2026-12-25T17:56:59+08:00",
+            "Stops": [
+                {"StopUID": "TAO1", "StationID": "3435", "StopName": {"Zh_tw": "水汴頭", "En": "ShueiBianTou"}, "StopPosition": {"PositionLat": 25.026746, "PositionLon": 121.305556}, "StopSequence": 1},
+                {"StopUID": "TAO2", "StationID": "3436", "StopName": {"Zh_tw": "下一站", "En": "Next"}, "StopPosition": {"PositionLat": 25.020000, "PositionLon": 121.300000}, "StopSequence": 2}
+            ]
+        }]);
+        let routes = json!([{
+            "RouteUID": "TAO101", "RouteName": {"Zh_tw": "101", "En": "101"},
+            "DepartureStopName": {"Zh_tw": "水汴頭", "En": "ShueiBianTou"},
+            "DestinationStopName": {"Zh_tw": "終點", "En": "Terminal"},
+            "Operators": [{"OperatorName": {"Zh_tw": "桃園客運", "En": "Taoyuan Bus"}}],
+            "SubRoutes": [{"SubRouteUID": "TAO1010", "Direction": 0, "FirstBusTime": "0600", "LastBusTime": "2200"}]
+        }]);
+        let (stops, routes, _) = parse_tdx_static(&sor, &routes);
+        assert_eq!(stops.len(), 2);
+        assert_eq!(routes[0].name_zh, "101");
+        assert_eq!(routes[0].first_bus, "06:00");
+        let bus = json!([{"PlateNumb": "ABC-123", "RouteUID": "TAO101", "SubRouteUID": "TAO1010", "RouteName": {"Zh_tw": "101", "En": "101"}, "Direction": 0, "BusPosition": {"PositionLat": 25.02, "PositionLon": 121.30}, "Speed": 30, "Azimuth": 90, "GPSTime": "2026-12-25T18:00:00+08:00", "DutyStatus": 1}]);
+        let eta = json!([{"RouteUID": "TAO101", "StopUID": "TAO1", "Direction": 0, "StopStatus": 0, "EstimateTime": 300}]);
+        let (buses, eta, _) = parse_tdx_realtime(&bus, &eta);
+        assert_eq!(buses.len(), 1);
+        assert_eq!(eta[0].estimate_secs, Some(300));
+    }
+
+    fn synthetic_dataset() -> Dataset {
+        let mk = |id: &str, name: &str, lat: f64, lon: f64, seq: i64| StopOnRoute {
+            stop_id: id.into(),
+            station_id: format!("st-{id}"),
+            name_zh: name.into(),
+            name_en: name.into(),
+            lat,
+            lon,
+            address: String::new(),
+            route_id: "R1".into(),
+            direction: 0,
+            seq,
+        };
+        let mut ds = Dataset {
+            city: "TaipeiOpen".into(),
+            source: "taipei_open".into(),
+            static_at: Instant::now(),
+            static_time_text: String::new(),
+            stops: vec![
+                mk("s1", "A", 25.0000, 121.5000, 1),
+                mk("s2", "B", 25.0050, 121.5050, 2),
+                mk("s3", "C", 25.0100, 121.5100, 3),
+                mk("s4", "D", 25.0150, 121.5150, 4),
+            ],
+            routes: vec![RouteInfo {
+                route_id: "R1".into(),
+                name_zh: "1".into(),
+                name_en: "1".into(),
+                departure_zh: "A".into(),
+                departure_en: "A".into(),
+                destination_zh: "D".into(),
+                destination_en: "D".into(),
+                operator_zh: "Op".into(),
+                first_bus: "05:00".into(),
+                last_bus: "22:00".into(),
+                first_bus_back: "05:00".into(),
+                last_bus_back: "22:00".into(),
+                headway_text: String::new(),
+                headway_avg_mins: Some(10.0),
+                ticket_zh: String::new(),
+                ticket_en: String::new(),
+                subroute_ids: vec![],
+            }],
+            realtime: vec![],
+            eta: vec![],
+            realtime_at: None,
+            realtime_time_text: String::new(),
+            error: String::new(),
+            index: HashMap::new(),
+        };
+        ds.build_index();
+        ds
+    }
+
+    #[test]
+    fn plan_direct_synthetic() {
+        let ds = synthetic_dataset();
+        let req = PlanReq {
+            city: "TaipeiOpen".into(),
+            from: PlanPoint { lat: 25.0001, lon: 121.5001, label: "from".into() },
+            to: PlanPoint { lat: 25.0151, lon: 121.5151, label: "to".into() },
+            depart: "10:00".into(),
+            radius_m: Some(800.0),
+        };
+        let out = plan_trips(&ds, &req);
+        let direct = out["direct"].as_array().unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0]["legs"][0]["route_name_zh"], "1");
+        assert_eq!(direct[0]["legs"][0]["board_stop"]["name_zh"], "A");
+        assert_eq!(direct[0]["legs"][0]["alight_stop"]["name_zh"], "D");
+        assert!(direct[0]["total_mins"].as_f64().unwrap() > 5.0);
+        assert_eq!(direct[0]["depart_clock"], "10:00");
+    }
+
+    #[test]
+    fn plan_reverse_no_direct() {
+        let ds = synthetic_dataset();
+        let req = PlanReq {
+            city: "TaipeiOpen".into(),
+            from: PlanPoint { lat: 25.0151, lon: 121.5151, label: "from".into() },
+            to: PlanPoint { lat: 25.0001, lon: 121.5001, label: "to".into() },
+            depart: "10:00".into(),
+            radius_m: Some(300.0),
+        };
+        let out = plan_trips(&ds, &req);
+        assert!(out["direct"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn eta_labels() {
+        assert_eq!(eta_label(-4).1, "Not in service today");
+        assert_eq!(eta_label(1).0, "尚未發車");
+    }
+}

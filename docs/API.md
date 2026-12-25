@@ -1,0 +1,66 @@
+# API 文件 / API Reference
+
+Base: `http://127.0.0.1:8921`（本機服務 / local service）
+
+TDX 金鑰（選填）：在 TDX 縣市查詢時，於請求標頭帶 `X-TDX-Client-Id` 與
+`X-TDX-Client-Secret`，或設定環境變數 `TDX_CLIENT_ID` / `TDX_CLIENT_SECRET`。
+金鑰只用於向 TDX 換 token（記憶體快取），不儲存、不記錄。未帶金鑰時用 TDX
+訪客模式（每 IP 每日 50 次，超限回 502 並附上游 429/401 訊息）。
+`city=TaipeiOpen` 為臺北開放資料，免金鑰。
+
+Optional TDX key: send `X-TDX-Client-Id` and `X-TDX-Client-Secret` headers, or
+set `TDX_CLIENT_ID` / `TDX_CLIENT_SECRET`. The key is only exchanged for a TDX
+token (memory cache); never stored or logged. Without a key, TDX guest mode
+applies (50 requests/day/IP; HTTP 502 with the upstream 429/401 message).
+`city=TaipeiOpen` is Taipei open data and needs no key.
+
+## Endpoints
+
+| Method | Path | 說明 / Description |
+|---|---|---|
+| GET | `/` | 雙語 GIS 前端 / Bilingual GIS frontend |
+| GET | `/api/health` | 健康檢查 / Health check |
+| GET | `/api/cities` | 資料範圍清單（TaipeiOpen＋22 縣市＋InterCity）/ Dataset list |
+| GET | `/api/sources` | 資料來源與實測紀錄 / Sources and verification notes |
+| GET | `/api/summary?city=` | 筆數彙總（路線／站位／站名／站序／即時車輛／ETA）/ Counts |
+| GET | `/api/routes?city=&q=&limit=` | 路線清單與搜尋（含首末班、班距、票價）/ Routes |
+| GET | `/api/stops?city=&q=&bbox=minLon,minLat,maxLon,maxLat&limit=` | 站牌（站位去重）/ Stops, deduplicated by station |
+| GET | `/api/route?city=&route_id=` | 路線詳情：雙向站序、逐站 ETA、即時車輛 / Route detail |
+| GET | `/api/realtime?city=&route_id=&limit=` | 即時公車位置 / Realtime bus positions |
+| GET | `/api/nearby?city=&lat=&lon=&radius=` | 附近站牌＋各路線 ETA / Nearby stops with ETAs |
+| GET | `/api/geocode?city=&q=` | 地址／地標定位（站牌名比對＋Nominatim）/ Geocoding |
+| POST | `/api/plan` | 行程規劃（直達＋一次轉乘，估算）/ Trip planning |
+| POST | `/api/tdx/check` | 驗證使用者 TDX 金鑰（換 token）/ Validate a TDX key |
+| GET | `/api/export/stops.geojson?city=&limit=` | 站牌 GeoJSON 匯出 / Stops GeoJSON |
+| GET | `/api/export/routes.csv?city=` | 路線 CSV 匯出 / Routes CSV |
+
+## POST /api/plan
+
+```json
+{
+  "city": "TaipeiOpen",
+  "from": {"lat": 25.0338, "lon": 121.5645, "label": "Taipei 101"},
+  "to": {"lat": 25.0143, "lon": 121.4637, "label": "Banqiao Station"},
+  "depart": "18:30",
+  "radius_m": 800
+}
+```
+
+`depart` 為臺北時間 HH:MM，空字串＝現在。回傳 `nearby_from`、`nearby_to`
+（鄰近站牌）、`direct` 與 `transfers` 方案（步行、候車與其來源
+`eta|headway|default`、乘車、總時間、`depart_clock`、`arrive_clock`、
+首末班警告），以及 `estimate_note` 估算方法說明。時間皆為估算。
+
+`depart` is Taipei time HH:MM; empty means now. The response contains nearby
+stops for both ends plus direct and one-transfer options with walking, waiting
+(and its source), riding, total time, departure/arrival clocks and
+first/last-bus warnings. All times are estimates.
+
+## 資料新鮮度 / Freshness
+
+靜態資料（站牌／路線）快取 6 小時；即時位置與 ETA 快取 30 秒。上游失敗時
+保留舊資料並在回應 `error` 欄位標示；無快取且上游失敗回 HTTP 502。
+
+Static data is cached for 6 hours; realtime positions and ETAs for 30 seconds.
+On upstream failure, stale data is kept and flagged in `error`; with no cache,
+HTTP 502 is returned.

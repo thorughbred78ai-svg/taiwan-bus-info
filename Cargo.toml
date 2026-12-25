@@ -1,0 +1,25 @@
+[package]
+name = "taiwan-bus-info"
+version = "1.0.0"
+edition = "2021"
+description = "台灣公車資訊平台 / Taiwan bus information platform: GIS stops and routes, realtime bus positions, arrival estimates and trip planning from Taipei open data (no key) and MOTC TDX (user-supplied key)"
+license = "MIT"
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+mimalloc = { version = "3", optional = true, default-features = false }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,3 +1,19 @@
+# Taiwan Bus Info — Routes, live buses and arrival estimates
+
+> **Pain point:** Bus riders need arrivals, not timetables. This GIS platform shows stops, routes, realtime positions and trip planning.
+
+[English](#english) | [繁體中文](#zh-tw)
+
+**One-line install:** `git clone https://github.com/thorughbred78ai-svg/taiwan-bus-info && cd taiwan-bus-info && cargo run --release → http://127.0.0.1:8921`
+
+![screenshot](docs/screenshot.png)
+
+**Ecosystem:** [Taiwan GIS AI](https://github.com/thorughbred78ai-svg/taiwan-gis-ai) · [Gov Data MCP](https://github.com/thorughbred78ai-svg/taiwan-gov-data-mcp) · [Showcase](https://thorughbred78ai-svg.github.io/)
+
+---
+
+<a id="zh-tw"></a>
+
 # 台灣公車資訊平台（taiwan-bus-info）
 
 [繁體中文](#繁體中文) | [English](#english)

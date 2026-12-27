@@ -1700,7 +1700,7 @@ fn err_response(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": "1.2.0", "port": 8921}))
+    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": env!("CARGO_PKG_VERSION"), "port": 8921}))
 }
 
 async fn cities_api() -> Json<Value> {

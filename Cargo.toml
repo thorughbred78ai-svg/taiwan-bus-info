@@ -1,6 +1,6 @@
 [package]
 name = "taiwan-bus-info"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "台灣公車資訊平台 / Taiwan bus information platform: GIS stops and routes, realtime bus positions, arrival estimates and trip planning from Taipei, New Taipei and Taoyuan open data (no key; Taoyuan static routes/Tao Xiao Ba/shapes), a 22-county official directory, and MOTC TDX (user-supplied key, Taoyuan stops/shapes/IsFreeBus/ETA)"
 license = "MIT"

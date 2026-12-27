@@ -69,6 +69,183 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const INDEX: &str = include_str!("index.html");
+const ICON_192: &[u8] = include_bytes!("icon-192.png");
+const ICON_512: &[u8] = include_bytes!("icon-512.png");
+const ICON_MASKABLE_512: &[u8] = include_bytes!("icon-maskable-512.png");
+
+/// PWA manifest (v1.4.0). Bilingual name; icons are original generated PNGs
+/// (no external logo). lang zh-Hant with the English name in `name` too so
+/// installers in either language show a meaningful title.
+const MANIFEST: &str = r##"{
+  "name": "台灣公車資訊平台 Taiwan Bus Information Platform",
+  "short_name": "台灣公車 Bus TW",
+  "description": "GIS 站牌／路線／即時公車位置與到站預估。GIS stops, routes, realtime bus positions and arrival estimates for Taiwan.",
+  "lang": "zh-Hant",
+  "dir": "ltr",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b4f6c",
+  "theme_color": "#0b4f6c",
+  "categories": ["travel", "navigation", "utilities"],
+  "icons": [
+    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}"##;
+
+/// Offline fallback page (bilingual; shown by the service worker when a
+/// navigation fails and no cached shell is available).
+const OFFLINE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>離線 Offline - 台灣公車資訊平台 Taiwan Bus Information Platform</title>
+<style>body{font-family:system-ui,"Noto Sans TC",sans-serif;background:#f4f6f8;color:#17242e;margin:0;padding:40px 18px;text-align:center}main{max-width:560px;margin:auto;background:#fff;border:1px solid #d8e0e7;border-radius:12px;padding:28px}button{background:#0d6e9f;color:#fff;border:0;border-radius:7px;padding:9px 16px;font:inherit;cursor:pointer}.muted{color:#5b6b78;font-size:14px}</style>
+</head><body><main>
+<h1>目前離線</h1>
+<p>無法連線到本機公車服務。先前快取的頁面與 API 資料仍可在主畫面開啟；即時車輛與到站預估在離線時無法更新，請勿把快取資料當作即時資訊。</p>
+<h2 lang="en">You are offline</h2>
+<p lang="en">The local bus service cannot be reached. Previously cached pages and API data remain available from the home screen; live bus positions and arrival estimates cannot update offline, so do not treat cached data as realtime.</p>
+<p class="muted">cannot_judge: realtime data unavailable offline / 離線時即時資料無法判讀</p>
+<button onclick="location.href='/'">重新連線 Retry</button>
+</main></body></html>"#;
+
+/// Service worker (v1.4.0): app-shell precache, stale-while-revalidate for
+/// GET /api/* and same-origin static assets, network-first navigation with
+/// cached-shell / offline-page fallback, Web Push display handler.
+/// Map tiles are never cached (volume + freshness); POSTs pass through.
+const SERVICE_WORKER: &str = r#"
+const VERSION = 'taiwan-bus-v1.4.0';
+const SHELL_CACHE = VERSION + '-shell';
+const API_CACHE = VERSION + '-api';
+const SHELL = ['/', '/offline.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png'];
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(SHELL_CACHE)
+    .then((c) => Promise.allSettled(SHELL.map((u) => c.add(u))))
+    .then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys()
+    .then((keys) => Promise.all(keys.filter((k) => !k.startsWith(VERSION)).map((k) => caches.delete(k))))
+    .then(() => self.clients.claim()));
+});
+function staleWhileRevalidate(req, cacheName) {
+  return caches.open(cacheName).then(async (cache) => {
+    const cached = await cache.match(req);
+    const network = fetch(req).then((res) => {
+      if (res && res.ok) cache.put(req, res.clone());
+      return res;
+    }).catch(() => null);
+    if (cached) { network.catch(() => {}); return cached; }
+    const res = await network;
+    if (res) return res;
+    if (new URL(req.url).pathname.startsWith('/api/')) {
+      return new Response(JSON.stringify({
+        error: 'offline: no cached response; realtime data cannot be judged',
+        status: 'cannot_judge',
+        note_zh: '離線且無快取：即時資料無法判讀',
+        note_en: 'Offline with no cache: realtime data cannot be judged'
+      }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('offline', { status: 503 });
+  });
+}
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (req.mode === 'navigate') {
+    e.respondWith(fetch(req).then((res) => {
+      const copy = res.clone();
+      caches.open(SHELL_CACHE).then((c) => c.put('/', copy));
+      return res;
+    }).catch(async () => (await caches.match('/')) || caches.match('/offline.html')));
+    return;
+  }
+  if (url.origin === self.location.origin) {
+    e.respondWith(staleWhileRevalidate(req, url.pathname.startsWith('/api/') ? API_CACHE : SHELL_CACHE));
+    return;
+  }
+  // Cross-origin: only the MapLibre library (app shell dependency) is
+  // stale-while-revalidate cached; map tiles and data pass through.
+  if (url.hostname === 'unpkg.com' && url.pathname.includes('maplibre-gl')) {
+    e.respondWith(staleWhileRevalidate(req, SHELL_CACHE));
+  }
+});
+self.addEventListener('push', (e) => {
+  let data = {};
+  try { data = e.data ? e.data.json() : {}; } catch (_) {
+    data = { body: e.data ? e.data.text() : '' };
+  }
+  const title = data.title || '台灣公車資訊平台 Taiwan Bus';
+  const options = {
+    body: data.body || '有新的公車資訊。New bus information is available.',
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    data: { url: data.url || '/' }
+  };
+  e.waitUntil(self.registration.showNotification(title, options));
+});
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || '/';
+  e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    for (const c of list) { if ('focus' in c) { c.navigate(url); return c.focus(); } }
+    return clients.openWindow(url);
+  }));
+});
+"#;
+
+/// VAPID public key from the environment (never embedded, never generated
+/// here). Absent/blank means Web Push is not enabled: status cannot_judge.
+fn vapid_public_key() -> Option<String> {
+    std::env::var("VAPID_PUBLIC_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn push_status_json(stored: usize) -> Value {
+    match vapid_public_key() {
+        Some(key) => json!({
+            "enabled": true,
+            "status": "enabled",
+            "vapid_public_key": key,
+            "subscriptions_stored": stored,
+            "sender": "not_implemented",
+            "note_zh": "已設定 VAPID 公鑰，可訂閱；本服務僅儲存訂閱（記憶體），不外送推播，實際發送需另行部署寄送端（VAPID 私鑰勿入 repo／聊天）。",
+            "note_en": "VAPID public key is set, so subscriptions are accepted; this service only stores subscriptions in memory and sends nothing. A separate sender holding the VAPID private key is required to deliver push."
+        }),
+        None => json!({
+            "enabled": false,
+            "status": "cannot_judge",
+            "vapid_public_key": null,
+            "subscriptions_stored": stored,
+            "sender": "not_implemented",
+            "note_zh": "未設定環境變數 VAPID_PUBLIC_KEY：Web Push 未啟用（cannot_judge），不會假造推播成功。訂閱端點仍可儲存訂閱（記憶體、不外送），供日後啟用。",
+            "note_en": "VAPID_PUBLIC_KEY is not set: Web Push is not enabled (cannot_judge) and no delivery is faked. The subscribe endpoint still stores subscriptions in memory without sending, ready for later enablement."
+        }),
+    }
+}
+
+/// Validate a browser PushSubscription JSON. Returns the endpoint on success.
+fn validate_push_subscription(v: &Value) -> Result<String, &'static str> {
+    let endpoint = v.get("endpoint").and_then(|e| e.as_str()).unwrap_or("").trim();
+    if !endpoint.starts_with("https://") || endpoint.len() > 2048 {
+        return Err("endpoint must be an https URL");
+    }
+    let keys = v.get("keys");
+    let p256dh = keys.and_then(|k| k.get("p256dh")).and_then(|x| x.as_str()).unwrap_or("");
+    let auth = keys.and_then(|k| k.get("auth")).and_then(|x| x.as_str()).unwrap_or("");
+    if p256dh.is_empty() || auth.is_empty() || p256dh.len() > 512 || auth.len() > 512 {
+        return Err("keys.p256dh and keys.auth are required");
+    }
+    Ok(endpoint.to_string())
+}
+
 const STATIC_TTL_SECS: u64 = 6 * 3600;
 const REALTIME_TTL_SECS: u64 = 30;
 const TAIPEI_BASE: &str = "https://tcgbusfs.blob.core.windows.net/blobbus";
@@ -335,6 +512,9 @@ struct App {
     cache: Arc<Mutex<HashMap<String, Arc<Dataset>>>>,
     tokens: Arc<Mutex<HashMap<u64, (String, Instant)>>>,
     geocode_cache: Arc<Mutex<HashMap<String, Value>>>,
+    /// Web Push subscriptions (endpoint -> subscription JSON), memory only.
+    /// Stored for a future sender; this service never sends push itself.
+    push_subs: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 fn now_epoch() -> i64 {
@@ -1699,8 +1879,82 @@ fn err_response(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({"error": msg}))).into_response()
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": env!("CARGO_PKG_VERSION"), "port": 8921}))
+async fn health(State(app): State<App>) -> Json<Value> {
+    let stored = app.push_subs.lock().map(|m| m.len()).unwrap_or(0);
+    Json(json!({"ok": true, "service": "taiwan-bus-info", "version": env!("CARGO_PKG_VERSION"), "port": 8921,
+        "pwa": {"manifest": "/manifest.webmanifest", "service_worker": "/sw.js", "offline": "/offline.html"},
+        "push": push_status_json(stored)}))
+}
+
+async fn manifest() -> Response {
+    ([(header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+      (header::CACHE_CONTROL, "public, max-age=3600")], MANIFEST).into_response()
+}
+
+async fn service_worker() -> Response {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+      (header::CACHE_CONTROL, "no-cache"),
+      (header::HeaderName::from_static("service-worker-allowed"), "/")], SERVICE_WORKER).into_response()
+}
+
+async fn offline_page() -> Html<&'static str> {
+    Html(OFFLINE_HTML)
+}
+
+async fn icon_192() -> Response {
+    ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], ICON_192).into_response()
+}
+
+async fn icon_512() -> Response {
+    ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], ICON_512).into_response()
+}
+
+async fn icon_maskable_512() -> Response {
+    ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], ICON_MASKABLE_512).into_response()
+}
+
+async fn push_config_api(State(app): State<App>) -> Json<Value> {
+    let stored = app.push_subs.lock().map(|m| m.len()).unwrap_or(0);
+    Json(push_status_json(stored))
+}
+
+/// Store a Web Push subscription (memory only, deduplicated by endpoint,
+/// capped). Never sends anything; when VAPID is unset the response says
+/// cannot_judge / not enabled instead of pretending delivery will happen.
+async fn push_subscribe_api(State(app): State<App>, axum::Json(body): axum::Json<Value>) -> Response {
+    let endpoint = match validate_push_subscription(&body) {
+        Ok(e) => e,
+        Err(m) => return err_response(StatusCode::BAD_REQUEST, m),
+    };
+    let stored = {
+        let mut map = match app.push_subs.lock() {
+            Ok(m) => m,
+            Err(_) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "subscription store unavailable"),
+        };
+        if !map.contains_key(&endpoint) && map.len() >= 1000 {
+            return err_response(StatusCode::TOO_MANY_REQUESTS, "subscription store full (1000)");
+        }
+        map.insert(endpoint, body);
+        map.len()
+    };
+    let mut out = push_status_json(stored);
+    out["ok"] = json!(true);
+    out["stored"] = json!(true);
+    out["sent"] = json!(false);
+    Json(out).into_response()
+}
+
+async fn push_unsubscribe_api(State(app): State<App>, axum::Json(body): axum::Json<Value>) -> Response {
+    let endpoint = body.get("endpoint").and_then(|e| e.as_str()).unwrap_or("");
+    let (removed, stored) = match app.push_subs.lock() {
+        Ok(mut map) => (map.remove(endpoint).is_some(), map.len()),
+        Err(_) => (false, 0),
+    };
+    let mut out = push_status_json(stored);
+    out["ok"] = json!(true);
+    out["removed"] = json!(removed);
+    out["sent"] = json!(false);
+    Json(out).into_response()
 }
 
 async fn cities_api() -> Json<Value> {
@@ -2265,10 +2519,20 @@ async fn main() {
         cache: Arc::new(Mutex::new(HashMap::new())),
         tokens: Arc::new(Mutex::new(HashMap::new())),
         geocode_cache: Arc::new(Mutex::new(HashMap::new())),
+        push_subs: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(service_worker))
+        .route("/offline.html", get(offline_page))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/icon-maskable-512.png", get(icon_maskable_512))
         .route("/api/health", get(health))
+        .route("/api/push/config", get(push_config_api))
+        .route("/api/push/subscribe", post(push_subscribe_api))
+        .route("/api/push/unsubscribe", post(push_unsubscribe_api))
         .route("/api/cities", get(cities_api))
         .route("/api/sources", get(sources_api))
         .route("/api/directory", get(directory_api))
@@ -2559,6 +2823,51 @@ mod tests {
         assert_eq!(parse_linestring("MULTILINESTRING((121.0 25.0,121.1 25.1))").len(), 2);
         assert!(parse_linestring("").is_empty());
         assert!(parse_linestring("LINESTRING(0 0)").is_empty());
+    }
+
+    #[test]
+    fn pwa_manifest_and_sw() {
+        let m: Value = serde_json::from_str(MANIFEST).unwrap();
+        assert!(m["name"].as_str().unwrap().contains("Taiwan Bus"));
+        assert!(m["name"].as_str().unwrap().chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        assert_eq!(m["display"], "standalone");
+        assert_eq!(m["start_url"], "/");
+        let icons = m["icons"].as_array().unwrap();
+        assert_eq!(icons.len(), 3);
+        assert!(icons.iter().any(|i| i["sizes"] == "192x192"));
+        assert!(icons.iter().any(|i| i["purpose"] == "maskable"));
+        // PNG magic + non-trivial size for the generated icons.
+        for icon in [ICON_192, ICON_512, ICON_MASKABLE_512] {
+            assert_eq!(&icon[..8], b"\x89PNG\r\n\x1a\n");
+            assert!(icon.len() > 500);
+        }
+        // Service worker: shell precache, SWR, offline fallback, push.
+        for needle in ["staleWhileRevalidate", "/offline.html", "addEventListener('push'",
+                       "addEventListener('notificationclick'", "cannot_judge", "skipWaiting"] {
+            assert!(SERVICE_WORKER.contains(needle), "sw missing {needle}");
+        }
+        assert!(OFFLINE_HTML.contains("cannot_judge"));
+        assert!(OFFLINE_HTML.contains("You are offline"));
+    }
+
+    #[test]
+    fn push_subscription_validation() {
+        let ok = json!({"endpoint": "https://push.example.com/abc",
+                        "keys": {"p256dh": "BPk", "auth": "secret-auth"}});
+        assert_eq!(validate_push_subscription(&ok).unwrap(), "https://push.example.com/abc");
+        assert!(validate_push_subscription(&json!({"endpoint": "http://x", "keys": {"p256dh": "a", "auth": "b"}})).is_err());
+        assert!(validate_push_subscription(&json!({"endpoint": "https://x"})).is_err());
+        assert!(validate_push_subscription(&json!({"endpoint": "https://x", "keys": {"p256dh": "", "auth": "b"}})).is_err());
+        // Status shape is honest in both branches (env-dependent enabled flag).
+        let st = push_status_json(2);
+        assert_eq!(st["subscriptions_stored"], 2);
+        assert_eq!(st["sender"], "not_implemented");
+        if st["enabled"] == json!(false) {
+            assert_eq!(st["status"], "cannot_judge");
+            assert!(st["vapid_public_key"].is_null());
+        } else {
+            assert_eq!(st["status"], "enabled");
+        }
     }
 
     #[test]

@@ -20,6 +20,13 @@ applies (50 requests/day/IP; HTTP 502 with the upstream 429/401 message).
 |---|---|---|
 | GET | `/` | 雙語 GIS 前端 / Bilingual GIS frontend |
 | GET | `/api/health` | 健康檢查 / Health check |
+| GET | `/manifest.webmanifest` | PWA manifest（雙語名稱／icons／standalone）/ PWA manifest |
+| GET | `/sw.js` | Service worker（app shell 快取、API stale-while-revalidate、離線 fallback、push 顯示）/ Service worker |
+| GET | `/offline.html` | 離線頁（雙語，cannot_judge）/ Offline page |
+| GET | `/icon-192.png`, `/icon-512.png`, `/icon-maskable-512.png` | PWA icons（原創產生 PNG）/ PWA icons |
+| GET | `/api/push/config` | Web Push 狀態：VAPID_PUBLIC_KEY 未設定回 enabled:false / status:cannot_judge / Web Push status |
+| POST | `/api/push/subscribe` | 儲存 PushSubscription（記憶體、上限 1000、不外送、sent:false）/ Store subscription, sends nothing |
+| POST | `/api/push/unsubscribe` | 移除訂閱 / Remove subscription |
 | GET | `/api/cities` | 資料範圍清單（TaipeiOpen＋NewTaipeiOpen＋TaoyuanOpen＋22 縣市＋InterCity）/ Dataset list |
 | GET | `/api/directory` | 22 縣市官方公車查詢目錄（免金鑰即時／免金鑰靜態／需 TDX 金鑰／官方網站）/ 22-county official directory |
 | GET | `/api/sources` | 資料來源與實測紀錄 / Sources and verification notes |

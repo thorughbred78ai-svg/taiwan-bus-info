@@ -50,8 +50,7 @@
 // 即時位置/到站預估快取 30 秒；抓取失敗保留舊資料並標 stale/error。
 
 #[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+service_core::define_global_allocator!();
 
 use axum::{
     extract::{Query, State},
@@ -1124,14 +1123,7 @@ async fn tdx_token(app: &App, id: &str, secret: &str) -> Result<String, String> 
 }
 
 fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    tw_data_utils::url_encode(s)
 }
 
 async fn tdx_get(app: &App, headers: &HeaderMap, path: &str) -> Result<Value, String> {
@@ -2410,11 +2402,7 @@ async fn stops_geojson(State(app): State<App>, headers: HeaderMap, Query(q): Que
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
+    tw_data_utils::csv_escape(s)
 }
 
 async fn routes_csv(State(app): State<App>, headers: HeaderMap, Query(q): Query<CityQuery>) -> Response {
@@ -2463,55 +2451,6 @@ async fn tdx_check_api(State(app): State<App>, axum::Json(req): axum::Json<Token
 
 // ---------- server bootstrap (socket activation + idle exit) ----------
 
-static LAST_ACTIVITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-async fn track_activity(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    LAST_ACTIVITY.store(now_epoch() as u64, std::sync::atomic::Ordering::Relaxed);
-    next.run(req).await
-}
-
-fn spawn_idle_exit() {
-    LAST_ACTIVITY.store(now_epoch() as u64, std::sync::atomic::Ordering::Relaxed);
-    let timeout: u64 = std::env::var("IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
-    if timeout == 0 {
-        return;
-    }
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(timeout.min(5).max(1)));
-        let last = LAST_ACTIVITY.load(std::sync::atomic::Ordering::Relaxed) as i64;
-        if now_epoch().saturating_sub(last) >= timeout as i64 {
-            println!("idle timeout ({timeout}s) reached, exiting");
-            std::process::exit(0);
-        }
-    });
-}
-
-async fn make_listener(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
-    let listen_fds: i32 = std::env::var("LISTEN_FDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    return if listen_fds >= 1 {
-        use std::os::unix::io::FromRawFd;
-        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(3) };
-        std_listener.set_nonblocking(true)?;
-        tokio::net::TcpListener::from_std(std_listener)
-    } else {
-        tokio::net::TcpListener::bind(&addr).await
-    };
-    #[cfg(not(unix))]
-    {
-        let _ = listen_fds;
-        tokio::net::TcpListener::bind(&addr).await
-    }
-}
 
 #[tokio::main]
 async fn main() {
@@ -2548,19 +2487,23 @@ async fn main() {
         .route("/api/export/stops.geojson", get(stops_geojson))
         .route("/api/export/routes.csv", get(routes_csv))
         .with_state(app_state)
-        .layer(axum::middleware::from_fn(track_activity));
+        ;
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8921);
-    let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| format!("127.0.0.1:{port}"));
+    let addr = service_core::resolve_bind(std::env::var("BIND_ADDR").ok().as_deref(), None, port);
     println!("taiwan-bus-info listening on http://{addr}");
-    spawn_idle_exit();
-    let listener = match make_listener(&addr).await {
+    let listener = match service_core::runtime::make_listener(&addr).await {
         Ok(v) => v,
         Err(e) => { eprintln!("error: cannot bind {addr}: {e} (address already in use or invalid; set PORT or BIND_ADDR to a free address)"); std::process::exit(1); }
     };
-    if let Err(e) = axum::serve(listener, app).await { eprintln!("error: server failed: {e}"); std::process::exit(1); }
+    let activity = std::sync::Arc::new(service_core::Activity::new());
+    let idle_secs = service_core::idle_secs_from_env();
+    let app = service_core::runtime::with_activity_tracking(app, activity.clone());
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(service_core::runtime::shutdown_signal(activity, idle_secs))
+        .await { eprintln!("error: server failed: {e }"); std::process::exit(1); }
 }
 
 #[cfg(test)]

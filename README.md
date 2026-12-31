@@ -38,9 +38,9 @@ Rust axum 單一服務（綁 `127.0.0.1:8921`、前端內嵌、mimalloc、system
 |---|---|---|---|---|
 | 臺北市公車動態資訊開放資料（data.taipei） | `tcgbusfs.blob.core.windows.net/blobbus/GetStop.gz` 等五檔 | 免 | 200：站序 28,798 列／416 條路線／5,377 個站位；路線 791 列；即時車輛 1,449 輛（18:22）；到站預估 29,415 列。涵蓋臺北市核准路線（含延伸新北市路段），非新北市自有市區公車全集 | `city=TaipeiOpen`（預設） |
 | 新北市公車動態資訊開放資料（data.ntpc.gov.tw） | `tcgbusfs.blob.core.windows.net/ntpcbus/GetStop.gz` 等同型態五檔 | 免 | 2026-12-25 18:41 實測 200：站序 33,435 列／640 條路線／8,799 個站位；路線 1,122 列；即時車輛 1,177 輛；到站預估 34,481 列。涵蓋新北市核准路線（含延伸臺北市路段），非臺北市自有市區公車全集。ETA 方向以站序紀錄為準（上游 GoBack 含 2=尚未發車、3=末班已駛離，非純方向） | `city=NewTaipeiOpen` |
-| 桃園市資料開放平台（opendata.tycg.gov.tw）「桃園市市區公車路線資料」 | 資料集頁 https://opendata.tycg.gov.tw/datalist/6d80b18f-94fd-4811-bac2-a48d72395328 ；路線資訊／線型 XML 資源下載（政府資料開放授權第1版、每日更新） | 免 | 2026-12-25 實測實際端點 200：路線資訊 469 列／457 個不重複路線 ID／T 開頭桃小巴 74 列／`RouteType=免費巴士` 77 列，但無站序／座標／班距／首末班；線型僅 2 條（1A 去／返程，86+122 點 `LINESTRING`）；拓撲僅 104 條邊（站 ID 無名稱座標）；「市區公車動態」資料集已下架（404）；文件主機 data.tycg.gov.tw DNS 無法解析。官方公告桃小巴全市 108 條（2026-12-02），開放路線資訊覆蓋落差如實標示 | `city=TaoyuanOpen`（免金鑰靜態：路線／桃小巴／免費巴士／已有線型）；站序／ETA 用 `city=Taoyuan`（TDX） |
+| 桃園資料開放平台（opendata.tycg.gov.tw）「市區公車路線資料」 | 資料集頁 https://opendata.tycg.gov.tw/datalist/6d80b18f-94fd-4811-bac2-a48d72395328 ；路線資訊／線型 XML 資源下載（政府資料開放授權第1版、每日更新） | 免 | 2026-12-25 實測實際端點 200：路線資訊 469 列／457 個不重複路線 ID／T 開頭桃小巴 74 列／`RouteType=免費巴士` 77 列，但無站序／座標／班距／首末班；線型僅 2 條（1A 去／返程，86+122 點 `LINESTRING`）；拓撲僅 104 條邊（站 ID 無名稱座標）；「市區公車動態」資料集已下架（404）；文件主機 data.tycg.gov.tw DNS 無法解析。官方公告桃小巴全市 108 條（2026-12-02），開放路線資訊覆蓋落差如實標示 | `city=TaoyuanOpen`（免金鑰靜態：路線／桃小巴／免費巴士／已有線型）；站序／ETA 用 `city=Taoyuan`（TDX） |
 | 交通部 TDX 運輸資料流通服務 | `tdx.transportdata.tw/api/basic/v2/Bus/...` | 使用者自填 Client Id/Secret；訪客模式每 IP 每日 50 次 | 訪客模式實測取得臺北／新北／桃園／臺中／臺南／高雄／基隆／新竹／嘉義／宜蘭／花蓮／臺東／澎湖／金門／連江站牌，及臺北路線／即時位置／到站預估／班距；配額用盡後回 429/401（本平台如實顯示，不假造）。桃園 v1.2.0 另讀 TDX `Shape`（線型 Geometry）與 `RouteFare`（`IsFreeBus` 免費巴士）；2026-12-25 訪客配額已用盡，桃園 Shape／StopOfRoute／Route 探測回 429/401，當日未重驗 TDX 桃園筆數 | `city=Taipei`…`LienchiangCounty`、`InterCity`（公路客運） |
-| OpenStreetMap Nominatim | `nominatim.openstreetmap.org` | 免 | 地標／站名可定位（如台北101、桃園車站）；門牌地址常查無結果（如桃園市桃園區縣府路1號回空） | `GET /api/geocode`（另含站牌名稱比對） |
+| OpenStreetMap Nominatim | `nominatim.openstreetmap.org` | 免 | 地標／站名可定位（如台北101、桃園車站）；門牌地址常查無結果（如桃園區縣府路1號回空） | `GET /api/geocode`（另含站牌名稱比對） |
 
 TDX 金鑰處理：使用者在頁面自填（只保存在頁面記憶體），經本機服務以 OAuth client_credentials 換 token（token 只快取於記憶體），不儲存、不記錄、不傳往 TDX 以外任何地方；亦可改用環境變數 `TDX_CLIENT_ID`／`TDX_CLIENT_SECRET`。申請金鑰：<https://tdx.transportdata.tw/> 註冊會員後於會員中心取得。
 
@@ -98,7 +98,7 @@ PORT=8921 IDLE_TIMEOUT_SECS=0 ./target/release/taiwan-bus-info
 |---|---|---|---|
 | 臺北市 | 免金鑰即時串接（`city=TaipeiOpen`） | [大臺北公車](https://ebus.gov.taipei/) | 免金鑰即時串接（臺北核准路線，含延伸新北路段） |
 | 新北市 | 免金鑰即時串接（`city=NewTaipeiOpen`） | [新北市政府公車動態資訊系統](https://e-bus.ntpc.gov.tw) | 免金鑰即時串接（新北核准路線，含延伸臺北路段） |
-| 桃園市 | 免金鑰靜態串接（`city=TaoyuanOpen`）＋需 TDX 金鑰（`city=Taoyuan` 站序／ETA） | [桃園市公車動態資訊系統](https://ebus.tycg.gov.tw/ebus/) | 桃園開放資料 469 列路線、桃小巴 T 路線 74 列／免費巴士 77 列、線型實測僅 1A 雙向；站序／站牌 GIS／即時 ETA 用 TDX 金鑰或官方網站 |
+| 桃園 | 免金鑰靜態串接（`city=TaoyuanOpen`）＋需 TDX 金鑰（`city=Taoyuan` 站序／ETA） | [公車動態資訊系統](https://ebus.tycg.gov.tw/ebus/) | 桃園開放資料 469 列路線、桃小巴 T 路線 74 列／免費巴士 77 列、線型實測僅 1A 雙向；站序／站牌 GIS／即時 ETA 用 TDX 金鑰或官方網站 |
 | 臺中市 | 需 TDX 金鑰（`city=Taichung`） | [臺中即時公車動態資訊](https://citybus.taichung.gov.tw/) | 本平台需 TDX 金鑰；未授權不串接市府 API |
 | 臺南市 | 需 TDX 金鑰（`city=Tainan`） | [大臺南公車](https://2384.tainan.gov.tw/NewTNBusWeb/) | 本平台需 TDX 金鑰（臺南資料介接 TDX） |
 | 高雄市 | 需 TDX 金鑰（`city=Kaohsiung`） | [高雄市公車動態資訊](https://ibusplus.tbkc.gov.tw/routeSearch) | 本平台需 TDX 金鑰 |
